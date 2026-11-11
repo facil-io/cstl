@@ -86,8 +86,8 @@ static void fio___openssl_clear_root_key(void *key) {
  * - Better performance for TLS handshakes
  */
 static void fio___openssl_make_root_key(void) {
-  static fio_lock_i lock = FIO_LOCK_INIT;
-  fio_lock(&lock);
+  static fio_lock_line_s lock = {FIO_LOCK_INIT};
+  fio_lock(&lock.lock);
   if (!fio___openssl_pkey) {
     FIO_LOG_DEBUG2("generating ECDSA P-256 private key for TLS...");
 
@@ -109,7 +109,7 @@ static void fio___openssl_make_root_key(void) {
                            fio___openssl_pkey);
     FIO_LOG_DEBUG2("ECDSA P-256 private key generated successfully.");
   }
-  fio_unlock(&lock);
+  fio_unlock(&lock.lock);
 }
 
 /*
@@ -984,8 +984,8 @@ static BIO_METHOD *fio___openssl_wbio_method = NULL;
 /** Initialize custom BIO methods. Thread-safe via lock. Call from constructor.
  */
 FIO_SFUNC void fio___openssl_init_bio_methods(void) {
-  static fio_lock_i lock = FIO_LOCK_INIT;
-  fio_lock(&lock);
+  static fio_lock_line_s lock = {FIO_LOCK_INIT};
+  fio_lock(&lock.lock);
   if (!fio___openssl_rbio_method || !fio___openssl_wbio_method) {
     /* Build locally; publish both only once fully initialized. */
     BIO_METHOD *r =
@@ -1006,7 +1006,7 @@ FIO_SFUNC void fio___openssl_init_bio_methods(void) {
         BIO_meth_free(w);
     }
   }
-  fio_unlock(&lock);
+  fio_unlock(&lock.lock);
 }
 
 /** Cleanup callback to free BIO methods at exit. */

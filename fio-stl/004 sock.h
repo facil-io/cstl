@@ -1066,9 +1066,9 @@ FIO_SFUNC fio_buf_info_s fio___sock_addr2txt(struct sockaddr *addr,
                   len,
                   r.buf,
                   64,
-                  port,
-                  16,
-                  (NI_NUMERICHOST | (with_port ? NI_NUMERICSERV : 0))))
+                  (with_port ? port : NULL),
+                  (with_port ? 16 : 0),
+                  (NI_NUMERICHOST | NI_NUMERICSERV)))
     goto finish;
   r.len = FIO_STRLEN(r.buf);
   if (with_port) {

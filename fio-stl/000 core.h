@@ -35,7 +35,7 @@ supports macros that will help detect and validate it's version.
 /** MINOR version: Deprecation, or significant features added. May break ABI. */
 #define FIO_VERSION_MINOR 8
 /** PATCH version: Bug fixes, minor features may be added. */
-#define FIO_VERSION_PATCH 5
+#define FIO_VERSION_PATCH 6
 /** Build version: optional build info (string), i.e. "beta.02" */
 /* #define FIO_VERSION_BUILD */
 
@@ -93,6 +93,26 @@ Settings - Behavioral defaults
 #ifndef FIO_MAP_WARNING_BITSIZE
 /** iMap and Map allocation size warning (log2), 24 == 16Mb. */
 #define FIO_MAP_WARNING_BITSIZE ((size_t)24)
+#endif
+
+/** Round number of bytes up to a page sized block. */
+#define FIO_MEM_BYTES2PAGES(size)                                              \
+  ((size > (SIZE_MAX - ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)))                  \
+       ? size                                                                  \
+       : (((size_t)(size) + ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)) &            \
+          ((~(size_t)0) << FIO_MEM_PAGE_SIZE_LOG)))
+
+#ifndef FIO_CACHE_LINE_SIZE
+#if defined(__GCC_DESTRUCTIVE_SIZE)
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE __GCC_DESTRUCTIVE_SIZE
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__powerpc64__)
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE 128
+#else
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE 64
+#endif
 #endif
 
 /* *****************************************************************************
@@ -569,6 +589,8 @@ Function Attributes
   /** Returns current value of property within the struct / union. */          \
   static F_type FIO_NAME(namespace, field_name)(T_type * o) {                  \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `get`!"); \
+    if (!o)                                                                    \
+      return (F_type){0};                                                      \
     return o->field_name;                                                      \
   }
 
@@ -584,20 +606,23 @@ Function Attributes
   static F_type FIO_NAME(FIO_NAME(namespace, F_name), set)(T_type * o,         \
                                                            F_type new_value) { \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `set`!"); \
+    if (!o)                                                                    \
+      return (F_type){0};                                                      \
     F_type old_value = o->F_name;                                              \
     o->F_name = new_value;                                                     \
     on_set(o);                                                                 \
     return old_value;                                                          \
   }
-/** Defines `get/set` functions for a field within a struct / union. */
-#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set) \
-  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)                  \
-  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
 
 /** Declares (names) `get/set` functions for a field within a struct / union. */
 #define FIO_DEF_GETSET_FUNC_DEC(static, namespace, T_type, F_type, F_name)     \
   FIO_DEF_GET_FUNC_DEC(static, namespace, T_type, F_type, F_name)              \
   FIO_DEF_SET_FUNC_DEC(static, namespace, T_type, F_type, F_name)
+
+/** Defines `get/set` functions for a field within a struct / union. */
+#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set) \
+  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)                  \
+  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
 
 #endif
 
@@ -720,6 +745,12 @@ Macro Stringifier
 #define FIO_MACRO2STR(macro) FIO___MACRO2STR_STEP2(macro)
 #endif
 
+#ifndef FIO_MACRO_CAT
+#define FIO___MACRO_CAT_STEP2(a, b) a##b
+/** Concatenates two macros. */
+#define FIO_MACRO_CAT(a, b) FIO___MACRO_CAT_STEP2(a, b)
+#endif
+
 /* *****************************************************************************
 Naming Macros
 ***************************************************************************** */
@@ -776,6 +807,7 @@ Pointer Math
 #define FIO_PTR_FIELD_OFFSET(T_type, field)                                    \
   ((uintptr_t)((&((T_type *)0xFF00)->field)) - 0xFF00)
 #endif
+
 /* *****************************************************************************
 Sleep / Thread Scheduling Macros
 ***************************************************************************** */
@@ -843,11 +875,14 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /* C11 Atomics are defined? */
 #if defined(__ATOMIC_RELAXED)
-/** An atomic load operation, returns value in pointer. */
+/** An atomic (acquire) load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj)                                           \
   do {                                                                         \
-    dest = __atomic_load_n((p_obj), __ATOMIC_SEQ_CST);                         \
+    dest = __atomic_load_n((p_obj), __ATOMIC_ACQUIRE);                         \
   } while (0)
+/** An atomic (release) store operation, no return value. */
+#define fio_atomic_store(p_obj, value)                                         \
+  __atomic_store_n((p_obj), (value), __ATOMIC_RELEASE)
 
 // clang-format off
 
@@ -879,11 +914,39 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /* Select the correct compiler builtin method. */
 #elif __has_builtin(__sync_add_and_fetch) || (__GNUC__ > 3) /* Atomic Implementation Selector */
-/** An atomic load operation, returns value in pointer. */
+/* Acquire barrier after a volatile load (orders later loads / stores).
+ * Release barrier before a volatile store (orders earlier loads / stores). */
+#if defined(__x86_64__) || defined(__i386__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() FIO_COMPILER_GUARD /* TSO */
+#define FIO___ATOMIC_RELEASE_BARRIER() FIO_COMPILER_GUARD /* TSO */
+#elif defined(__aarch64__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("dmb ishld" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#elif defined(__arm__) && defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#elif defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("lwsync" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("lwsync" ::: "memory")
+#elif defined(__riscv)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("fence r,rw" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("fence rw,w" ::: "memory")
+#else /* unknown architecture: full barrier */
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __sync_synchronize()
+#define FIO___ATOMIC_RELEASE_BARRIER() __sync_synchronize()
+#endif
+/** An atomic (acquire) load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj)                                           \
   do {                                                                         \
-    dest = *(p_obj);                                                           \
-  } while (!__sync_bool_compare_and_swap((p_obj), dest, dest))
+    dest = *(volatile __typeof__(*(p_obj)) *)(p_obj);                          \
+    FIO___ATOMIC_ACQUIRE_BARRIER();                                            \
+  } while (0)
+/** An atomic (release) store operation, no return value. */
+#define fio_atomic_store(p_obj, value)                                         \
+  do {                                                                         \
+    FIO___ATOMIC_RELEASE_BARRIER();                                            \
+    *(volatile __typeof__(*(p_obj)) *)(p_obj) = (value);                       \
+  } while (0)
 
 
 /** An atomic compare and exchange operation, returns true if an exchange occurred. On failure, `p_expected` is overwritten with the value found at `p_obj`, matching the C11 atomics contract. */
@@ -957,6 +1020,12 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /** An atomic load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj) (dest = *(p_obj))
+/** An atomic store operation (compiler guard + write; x64 is TSO). */
+#define fio_atomic_store(p_obj, value)                                         \
+  do {                                                                         \
+    _ReadWriteBarrier();                                                       \
+    *(p_obj) = (value);                                                        \
+  } while (0)
 
 /* _InterlockedCompareExchange* only returns the prior value; these wrappers
  * also write it back into `*p_expected` on failure, matching the C11
@@ -1059,107 +1128,65 @@ FIO_IFUNC int fio___atomic_cmpxchg64(int64_t volatile *p_obj,
 Spin-Locks
 ***************************************************************************** */
 
-/** Initialization value for a spin lock. */
+/** Initialization value for a spin lock (`fio_lock_i`). */
 #define FIO_LOCK_INIT 0
-/** A numbered sub-lock index, must be less than 8. Zero == the master lock. */
-#define FIO_LOCK_SUBLOCK(sub) ((uint8_t)(1U) << ((sub)&7))
+
 /** A spin lock type, must be initialized to `FIO_LOCK_INIT` before use. */
-typedef volatile unsigned char fio_lock_i;
+typedef volatile size_t fio_lock_i;
+
+/**
+ * A spin lock (`.lock`) that fills a whole, aligned, cache line.
+ *
+ * Use for global / static locks, so threads waiting for the lock don't steal
+ * the cache line of nearby data. Initialize with `{FIO_LOCK_INIT}` (or leave
+ * static storage zeroed) and pass `&x.lock` to the lock functions.
+ *
+ * Only use where the alignment is honored (static storage), embed a plain
+ * `fio_lock_i` in heap allocated structures.
+ */
+typedef struct {
+  FIO_ALIGN(FIO_CACHE_LINE_SIZE) fio_lock_i lock;
+  uint8_t pad___[FIO_CACHE_LINE_SIZE - sizeof(fio_lock_i)];
+} fio_lock_line_s;
 
 #ifndef FIO___LOCK_RESCHDULE_EVERY_LOG
-#define FIO___LOCK_RESCHDULE_EVERY_LOG 8
+/** A spinning `fio_lock` reschedules once every 2^LOG failed attempts. */
+#define FIO___LOCK_RESCHDULE_EVERY_LOG 4
 #endif
-/**
- * Tries to lock a group of sublocks.
- *
- * Combine a number of sublocks using OR (`|`) and the FIO_LOCK_SUBLOCK(i)
- * macro. i.e.:
- *
- *```c
- * if(!fio_trylock_group(&lock,
- *                       FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2))) {
- *    // act in lock
- * }
- * fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2)));
- * ```
- *
- * Returns 0 on success and non-zero on failure.
- */
-FIO_IFUNC uint8_t fio_trylock_group(fio_lock_i *lock, uint8_t group) {
-  if (!group)
-    group = 1;
-  FIO_COMPILER_GUARD;
-  uint8_t state = fio_atomic_or(lock, group);
-  if (!(state & group))
-    return 0;
-  /* store the acquired locks in `state`. */
-  state = (uint8_t)(~((~state) & group));
-  /* release the locks we acquired */
-  fio_atomic_and(lock, state);
-  return 1;
+
+/** Returns 1 if the lock is locked, 0 otherwise. */
+FIO_IFUNC bool FIO_NAME_BL(fio, locked)(fio_lock_i *lock) {
+  return lock && *lock;
 }
 
-/**
- * Busy waits for a group lock to become available - not recommended.
- *
- * See `fio_trylock_group` for details.
- */
-FIO_IFUNC void fio_lock_group(fio_lock_i *lock, uint8_t group) {
+/** Tries to lock a spinlock. Returns 0 on success and 1 on failure. */
+FIO_IFUNC FIO___TSAN_AVOID bool fio_trylock(fio_lock_i *lock) {
+  if (!lock)
+    return 0;
+  FIO_COMPILER_GUARD;
+  if (*lock) /* probe (read only) before writing */
+    return 1;
+  return fio_atomic_or(lock, 1) != 0;
+}
+
+/** Busy waits for the lock to become available - avoid long waits. */
+FIO_IFUNC void fio_lock(fio_lock_i *lock) {
   size_t i = 0;
-  while (fio_trylock_group(lock, group)) {
-    if ((i++ & (1U << FIO___LOCK_RESCHDULE_EVERY_LOG))) {
-      i = 0;
-      FIO_THREAD_RESCHEDULE();
-    }
+  if (!lock)
+    return;
+  while (fio_trylock(lock)) {
+    if (!(++i & ((1U << FIO___LOCK_RESCHDULE_EVERY_LOG) - 1)))
+      FIO_THREAD_RESCHEDULE(); /* the holder may be preempted - let it run */
+    else
+      FIO_THREAD_YIELD();
   }
 }
 
-/** Unlocks a sublock group, no matter which thread owns which sublock. */
-FIO_IFUNC void fio_unlock_group(fio_lock_i *lock, uint8_t group) {
-  if (!group)
-    group = 1;
-  fio_atomic_and(lock, (uint8_t)(~group));
-}
-
-/** Tries to lock all sublocks. Returns 0 on success and 1 on failure. */
-FIO_IFUNC uint8_t fio_trylock_full(fio_lock_i *lock) {
-  return fio_trylock_group(lock, (uint8_t)(~0));
-}
-
-/** Busy waits for all sub lock to become available - not recommended. */
-FIO_IFUNC void fio_lock_full(fio_lock_i *lock) {
-  fio_lock_group(lock, (uint8_t)(~0));
-}
-
-/** Unlocks all sub locks, no matter which thread owns the lock. */
-FIO_IFUNC void fio_unlock_full(fio_lock_i *lock) { fio_atomic_and(lock, 0); }
-
-/**
- * Tries to acquire the default lock (sublock 0).
- *
- * Returns 0 on success and 1 on failure.
- */
-FIO_IFUNC uint8_t fio_trylock(fio_lock_i *lock) {
-  return fio_trylock_group(lock, (uint8_t)1);
-}
-
-/** Busy waits for the default lock to become available - not recommended. */
-FIO_IFUNC void fio_lock(fio_lock_i *lock) { fio_lock_group(lock, (uint8_t)1); }
-
-/** Unlocks the default lock, no matter which thread owns the lock. */
-FIO_IFUNC void fio_unlock(fio_lock_i *lock) {
-  fio_unlock_group(lock, (uint8_t)1);
-}
-
-/** Returns 1 if the lock is locked, 0 otherwise. */
-FIO_IFUNC uint8_t FIO_NAME_BL(fio, locked)(fio_lock_i *lock) {
-  return ((*lock) & 1);
-}
-
-/** Returns 1 if the lock is locked, 0 otherwise. */
-FIO_IFUNC uint8_t FIO_NAME_BL(fio, group_locked)(fio_lock_i *lock,
-                                                 uint8_t group) {
-  return !!((*lock) & group);
+/** Unlocks a spinlock. Returns non-zero if lock wasn't locked. */
+FIO_IFUNC bool fio_unlock(fio_lock_i *lock) {
+  if (!lock)
+    return 0;
+  return fio_atomic_and(lock, 0) == 0;
 }
 
 /* *****************************************************************************
@@ -1274,28 +1301,7 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     return (size_t)((max_concurrent_allocations) * (units_per_allocation));    \
   }
 
-/**
- * FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation,
- *                           max_concurrent_allocations)
- *
- * A contention-safe variant of FIO_STATIC_ALLOC_DEF for short-lived scratch
- * slots with an explicit checkout lifecycle. Unlike the round-robin variant
- * (which silently reuses slots past `max_concurrent_allocations`), this
- * allocator returns NULL when every slot is busy, letting callers fall back
- * gracefully instead of corrupting an in-flight user of the slot.
- *
- * The busy map (a bitmap, one bit per slot) is kept apart from the slot
- * buffer: slots hold only `type_T` data (naturally aligned, cache-line aligned
- * where FIO_ALIGN is supported). Checkout scans the map a word at a time
- * (one read per `sizeof(size_t) * 8` slots) from slot 0, so busy pools scan
- * cheaply and lightly loaded pools keep reusing the same cache-warm slots.
- *
- * Generated API:
- *   type_T *name##_try(void);      - checkout a slot, or NULL if all busy.
- *   void    name##_free(type_T *); - release a slot returned by name##_try
- *                                    (NULL / foreign pointers are ignored).
- *   size_t  name##_size(void);     - logical arena capacity in type_T units.
- */
+/* safe static memory pool allocation helper macros */
 #define FIO___SAFE_ALLOC_MAP_BITS (sizeof(size_t) * 8)
 #define FIO___SAFE_ALLOC_MAP_LEN(n)                                            \
   (((n) + FIO___SAFE_ALLOC_MAP_BITS - 1) / FIO___SAFE_ALLOC_MAP_BITS)
@@ -1308,6 +1314,18 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     !((n) % FIO___SAFE_ALLOC_MAP_BITS))                                        \
        ? ~(size_t)0                                                            \
        : (FIO___SAFE_ALLOC_MAP_BIT(n) - 1))
+/**
+ * FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation,
+ *                           max_concurrent_allocations)
+ *
+ * Defines a static pool of `max_concurrent_allocations` scratch slots, each
+ * holding `units_per_allocation` elements of `type_T`. Thread-safe.
+ *
+ * Generates three `static` functions:
+ *   type_T *name##_try(void);      - checks out a slot; NULL if all are in use.
+ *   void    name##_free(type_T *); - returns a slot from name##_try.
+ *   size_t  name##_size(void);     - pool capacity in `type_T` units.
+ */
 #define FIO_STATIC_SAFE_ALLOC_DEF(name,                                        \
                                   type_T,                                      \
                                   units_per_allocation,                        \
@@ -1324,7 +1342,7 @@ must be returned. The memory remains valid until its round-robin slot is reused.
         map_[FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations)];            \
     FIO_ALIGN(64) name##__slot_s slot_[(max_concurrent_allocations)];          \
   } name##___state;                                                            \
-  /** Checks out a slot; returns its data block, or NULL when all are busy. */ \
+  /** Checks out a slot; returns NULL when all slots are in use. */            \
   FIO_SFUNC FIO_WARN_UNUSED type_T *name##_try(void) {                         \
     for (size_t w = 0;                                                         \
          w < FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations);             \
@@ -1347,18 +1365,341 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     }                                                                          \
     return NULL;                                                               \
   }                                                                            \
-  /** Releases a slot previously returned by name##_try. */                    \
-  FIO_SFUNC void name##_free(type_T *ptr) {                                    \
+  /** Releases a slot previously returned by name##_try. Fails if foreign. */  \
+  FIO_SFUNC int name##_free(type_T *ptr) {                                     \
     size_t at = ((uintptr_t)ptr - (uintptr_t)name##___state.slot_) /           \
                 sizeof(name##__slot_s);                                        \
-    if (at < (size_t)(max_concurrent_allocations) &&                           \
-        ptr == name##___state.slot_[at].data_)                                 \
-      fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),       \
-                     ~FIO___SAFE_ALLOC_MAP_BIT(at));                           \
+    if (FIO_UNLIKELY(at >= (size_t)(max_concurrent_allocations) ||             \
+                     ptr != name##___state.slot_[at].data_))                   \
+      return -1;                                                               \
+    fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),         \
+                   ~FIO___SAFE_ALLOC_MAP_BIT(at));                             \
+    return 0;                                                                  \
   }                                                                            \
   /** Returns the logical arena capacity in `type_T` units. */                 \
   FIO_IFUNC size_t name##_size(void) {                                         \
     return (size_t)((max_concurrent_allocations) * (units_per_allocation));    \
+  }
+
+/** Declares the functions defined by `FIO_STATIC_PAGE_ALLOC_DEF`. */
+#define FIO_STATIC_PAGE_ALLOC_DEC(extern, name, page_log, total_bytes)         \
+  /** Resets the lock. Call in the child process after `fork`. */              \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(void *is_null); \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */         \
+  extern int name##_free(void *mem, size_t bytes);                             \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */         \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned);     \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */          \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,                       \
+                                              size_t old_bytes,                \
+                                              size_t new_bytes,                \
+                                              size_t aligned_hint);
+
+/**
+ * Defines a page allocator over a static arena of `total_bytes` bytes, using
+ * pages of `2^page_log` bytes. The arena must be at least four pages long.
+ *
+ * Generates `name_alloc`, `name_realloc`, `name_free` and `name_on_fork`.
+ */
+#define FIO_STATIC_PAGE_ALLOC_DEF(extern, name, page_log, total_bytes)         \
+  FIO_ASSERT_STATIC((page_log) >= 0 &&                                         \
+                        (page_log) < sizeof(size_t) * CHAR_BIT &&              \
+                        ((size_t)1 << (page_log)) >= sizeof(size_t),           \
+                    "static page size must fit size_t and hold a word");       \
+  FIO_ASSERT_STATIC((total_bytes) >= (1ULL << ((page_log) + 2)) &&             \
+                        (total_bytes) <=                                       \
+                            SIZE_MAX - (((size_t)1 << (page_log)) - 1),        \
+                    "static arena size and page padding must be at least 4 "   \
+                    "pages long and fit size_t");                              \
+  /* Static Memory Allocator State */                                          \
+  static struct {                                                              \
+    fio_lock_line_s lock;                                                      \
+    uint64_t bitmap[1 + ((((total_bytes) + ((1ULL << (page_log)) - 1)) >>      \
+                          (page_log)) >>                                       \
+                         6)];                                                  \
+    uint8_t memory[(((total_bytes) + ((1ULL << (page_log)) - 1)) |             \
+                    ((1ULL << (page_log)) - 1))];                              \
+  } name##___state;                                                            \
+  /* Rounds up `bytes` to nearest number of pages. */                          \
+  FIO_IFUNC size_t name##___pages(size_t bytes) {                              \
+    return (bytes >> (page_log)) + !!(bytes & ((1ULL << (page_log)) - 1));     \
+  }                                                                            \
+  FIO_IFUNC size_t name##___pages_total(void) {                                \
+    return (((total_bytes) + ((1ULL << (page_log)) - 1)) >> (page_log));       \
+  }                                                                            \
+  /* Returns the first page-aligned address in the static buffer. */           \
+  FIO_IFUNC uint8_t *name##___static_buffer(void) {                            \
+    return name##___state.memory +                                             \
+           (((~(uintptr_t)name##___state.memory) + 1) &                        \
+            ((1ULL << (page_log)) - 1));                                       \
+  }                                                                            \
+  /* Returns the page index of `mem`, or SIZE_MAX if outside the arena. */     \
+  FIO_IFUNC size_t name##___pos(void *mem) {                                   \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)mem;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity)                        \
+      return SIZE_MAX;                                                         \
+    return (size_t)(address - start) >> (page_log);                            \
+  }                                                                            \
+  typedef struct {                                                             \
+    size_t first;                                                              \
+    size_t last;                                                               \
+    uint64_t head;                                                             \
+    uint64_t tail;                                                             \
+  } name##___bitmap_info_s;                                                    \
+  FIO_IFUNC name##___bitmap_info_s name##___bitmap_info(size_t at,             \
+                                                        size_t pages) {        \
+    const size_t end = at + pages - 1;                                         \
+    return (name##___bitmap_info_s){                                           \
+        .first = at >> 6,                                                      \
+        .last = end >> 6,                                                      \
+        .head = UINT64_MAX << (at & 63),                                       \
+        .tail = UINT64_MAX >> (63 - (end & 63)),                               \
+    };                                                                         \
+  }                                                                            \
+  /* Returns the distance from `at` to the first free run, or SIZE_MAX. */     \
+  FIO_IFUNC size_t name##___next_available(size_t at, size_t pages) {          \
+    const size_t total = name##___pages_total();                               \
+    if (!pages || at >= total || pages > total - at)                           \
+      return SIZE_MAX;                                                         \
+    const size_t original = at;                                                \
+    const size_t last_start = total - pages;                                   \
+    for (;;) {                                                                 \
+      name##___bitmap_info_s info = name##___bitmap_info(at, pages);           \
+      if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))       \
+        return SIZE_MAX;                                                       \
+      size_t word = info.first;                                                \
+      uint64_t busy = name##___state.bitmap[word] & info.head;                 \
+      if (info.first == info.last) {                                           \
+        /* Only bits shared by head and tail belong to this range. */          \
+        busy &= info.tail;                                                     \
+      } else if (!busy) {                                                      \
+        /* Every bit in an interior word belongs to this range. */             \
+        for (++word; word < info.last; ++word) {                               \
+          busy = name##___state.bitmap[word];                                  \
+          if (busy)                                                            \
+            break;                                                             \
+        }                                                                      \
+        if (word == info.last)                                                 \
+          busy = name##___state.bitmap[word] & info.tail;                      \
+      }                                                                        \
+      if (!busy)                                                               \
+        return at - original;                                                  \
+      /* Skip past the highest occupied page found in this word. */            \
+      at = (word << 6) + fio_msb_index_unsafe(busy) + 1;                       \
+      if (at > last_start)                                                     \
+        return SIZE_MAX;                                                       \
+    }                                                                          \
+  }                                                                            \
+  /* Attempt to occupy range, return error if unavailable (no allocation) */   \
+  FIO_IFUNC int name##___set_used(size_t at, size_t pages) {                   \
+    int err = 0;                                                               \
+    if (!pages || at >= name##___pages_total() ||                              \
+        pages > name##___pages_total() - at)                                   \
+      return -1;                                                               \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);             \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))         \
+      return -1;                                                               \
+    /* single word fast path */                                                \
+    if (info.first == info.last) {                                             \
+      info.head &= info.tail;                                                  \
+      fio_lock(&name##___state.lock.lock);                                     \
+      if ((name##___state.bitmap[info.first] & info.head))                     \
+        err = -1;                                                              \
+      else                                                                     \
+        name##___state.bitmap[info.first] |= info.head;                        \
+      fio_unlock(&name##___state.lock.lock);                                   \
+      return err;                                                              \
+    }                                                                          \
+    /* multi word test */                                                      \
+    fio_lock(&name##___state.lock.lock);                                       \
+    if ((name##___state.bitmap[info.first] & info.head))                       \
+      err = -1;                                                                \
+    for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)          \
+      err -= !!name##___state.bitmap[wrd];                                     \
+    err -= !!(name##___state.bitmap[info.last] & info.tail);                   \
+    if (!err) {                                                                \
+      name##___state.bitmap[info.first] |= info.head;                          \
+      for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)        \
+        name##___state.bitmap[wrd] = UINT64_MAX;                               \
+      name##___state.bitmap[info.last] |= info.tail;                           \
+    }                                                                          \
+    fio_unlock(&name##___state.lock.lock);                                     \
+    err = 0 - (!!err);                                                         \
+    return err;                                                                \
+  }                                                                            \
+  /* Clears range. Returns -1 if invalid or any requested bit was clear. */    \
+  FIO_SFUNC int name##___set_free(size_t at, size_t pages) {                   \
+    int err = 0;                                                               \
+    if (!pages || at >= name##___pages_total() ||                              \
+        pages > name##___pages_total() - at)                                   \
+      return -1;                                                               \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);             \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))         \
+      return -1;                                                               \
+    if (info.first == info.last) {                                             \
+      info.head &= info.tail;                                                  \
+      fio_lock(&name##___state.lock.lock);                                     \
+      err |= ((name##___state.bitmap[info.first] & info.head) != info.head);   \
+      name##___state.bitmap[info.first] &= ~info.head;                         \
+      fio_unlock(&name##___state.lock.lock);                                   \
+      if (err)                                                                 \
+        errno = EBADF;                                                         \
+      return err ? -1 : 0;                                                     \
+    }                                                                          \
+    fio_lock(&name##___state.lock.lock);                                       \
+    err |= ((name##___state.bitmap[info.first] & info.head) != info.head);     \
+    name##___state.bitmap[info.first] &= ~info.head;                           \
+    for (size_t wrd = info.first + 1; wrd < info.last; ++wrd) {                \
+      err |= (name##___state.bitmap[wrd] != UINT64_MAX);                       \
+      name##___state.bitmap[wrd] = 0;                                          \
+    }                                                                          \
+    err |= ((name##___state.bitmap[info.last] & info.tail) != info.tail);      \
+    name##___state.bitmap[info.last] &= ~info.tail;                            \
+    fio_unlock(&name##___state.lock.lock);                                     \
+    err = 0 - (!!err);                                                         \
+    if (err)                                                                   \
+      errno = EBADF;                                                           \
+    return err;                                                                \
+  }                                                                            \
+  /** Resets the lock. Call in the child process after `fork`. */              \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(                \
+      void *is_null) {                                                         \
+    (void)is_null;                                                             \
+    name##___state.lock.lock = FIO_LOCK_INIT;                                  \
+  }                                                                            \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */         \
+  extern int name##_free(void *mem, size_t bytes) {                            \
+    if (!mem)                                                                  \
+      return 0;                                                                \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)mem;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity || !bytes ||            \
+        bytes > capacity - (size_t)(address - start)) {                        \
+      errno = EINVAL;                                                          \
+      return -1; /* ERROR: not our memory / not allocated */                   \
+    }                                                                          \
+    const size_t at = (size_t)(address - start) >> (page_log);                 \
+    bytes = name##___pages(bytes);                                             \
+    if (bytes > name##___pages_total() - at) {                                 \
+      errno = EINVAL;                                                          \
+      return -1;                                                               \
+    }                                                                          \
+    /* move pointer to page boundary if user didn't pass allocation root  */   \
+    mem = name##___static_buffer() + (at << (page_log));                       \
+    /* zero out memory, mem is aligned, safe to de-reference. */               \
+    union {                                                                    \
+      void *ptr;                                                               \
+      size_t *wrd;                                                             \
+    } u = {.ptr = mem};                                                        \
+    for (size_t pages = 0; pages < bytes; ++pages) {                           \
+      const size_t offset = (pages << (page_log)) / sizeof(size_t);            \
+      for (size_t words = 0; words < ((1ULL << (page_log)) / sizeof(size_t));  \
+           ++words)                                                            \
+        u.wrd[offset + words] = 0;                                             \
+    }                                                                          \
+    return name##___set_free(name##___pos(mem), bytes);                        \
+  }                                                                            \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */         \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned) {    \
+    /* convert requested number of bytes to pages */                           \
+    bytes = name##___pages(bytes);                                             \
+    /* isolate alignment's lowest bit */                                       \
+    aligned = (aligned & ((~aligned) + 1));                                    \
+    aligned = aligned < (1ULL << (page_log)) ? (1ULL << (page_log)) : aligned; \
+    const uintptr_t aligned_head_mask = (aligned - 1);                         \
+    const uintptr_t aligned_tail_mask = ~aligned_head_mask;                    \
+    uint8_t *mem = name##___static_buffer();                                   \
+    if (!bytes)                                                                \
+      return NULL;                                                             \
+    if (aligned > ((total_bytes) >> 2)) {                                      \
+      errno = EINVAL;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (bytes > (((total_bytes) >> (page_log)) >> 1)) {                        \
+      errno = ENOMEM;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    for (;;) {                                                                 \
+      size_t next = name##___next_available(name##___pos(mem), bytes);         \
+      if (next == SIZE_MAX) {                                                  \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      mem += (next << (page_log));                                             \
+      if ((uintptr_t)mem > UINTPTR_MAX - aligned_head_mask) {                  \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      mem = (uint8_t *)(((uintptr_t)mem + aligned_head_mask) &                 \
+                        aligned_tail_mask);                                    \
+      if (name##___pos(mem) == SIZE_MAX) {                                     \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      if (name##___set_used(name##___pos(mem), bytes))                         \
+        continue;                                                              \
+      return mem;                                                              \
+    }                                                                          \
+    return NULL;                                                               \
+  }                                                                            \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */          \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,                       \
+                                              size_t old_bytes,                \
+                                              size_t new_bytes,                \
+                                              size_t aligned_hint) {           \
+    old_bytes = name##___pages(old_bytes);                                     \
+    new_bytes = name##___pages(new_bytes);                                     \
+    if (new_bytes > (((total_bytes) >> (page_log)) >> 1)) {                    \
+      errno = ENOMEM;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (!old)                                                                  \
+      return name##_alloc((new_bytes << (page_log)), aligned_hint);            \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)old;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity || !old_bytes ||        \
+        old_bytes > ((capacity - (size_t)(address - start)) >> (page_log))) {  \
+      errno = EINVAL;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (old_bytes == new_bytes) {                                              \
+      return old;                                                              \
+    }                                                                          \
+    if (old_bytes < new_bytes) {                                               \
+      /* attempt to occupy adjacent pages, if success, return old */           \
+      if (!name##___set_used(                                                  \
+              name##___pos((uint8_t *)old + (old_bytes << (page_log))),        \
+              new_bytes - old_bytes))                                          \
+        return old;                                                            \
+      /* attempt to allocate, if success, copy and return new */               \
+      void *mem = name##_alloc(new_bytes << (page_log), aligned_hint);         \
+      if (!mem)                                                                \
+        return NULL;                                                           \
+      union {                                                                  \
+        void *ptr;                                                             \
+        size_t *wrd;                                                           \
+      } src = {.ptr = old}, dest = {.ptr = mem};                               \
+      for (size_t pages = 0; pages < old_bytes; ++pages) {                     \
+        const size_t offset = (pages << (page_log)) / sizeof(size_t);          \
+        for (size_t words = 0;                                                 \
+             words < ((1ULL << (page_log)) / sizeof(size_t));                  \
+             ++words)                                                          \
+          dest.wrd[offset + words] = src.wrd[offset + words];                  \
+      }                                                                        \
+      name##_free(old, (old_bytes << (page_log)));                             \
+      return mem;                                                              \
+    }                                                                          \
+    if (!new_bytes) {                                                          \
+      name##_free(old, (old_bytes << (page_log)));                             \
+      return NULL;                                                             \
+    }                                                                          \
+    name##_free((uint8_t *)old + (new_bytes << (page_log)),                    \
+                ((old_bytes - new_bytes) << (page_log)));                      \
+    return old;                                                                \
   }
 
 /* *****************************************************************************
@@ -1939,7 +2280,7 @@ Memory Leak Detection
 #define FIO___LEAK_COUNTER_DEF(name)                                           \
   size_t FIO_NAME(fio___leak_counter, name)(size_t i);                         \
   void FIO_NAME(fio___leak_counter_cleanup, name)(void *i);                    \
-  /* now do not need FIO_WEAK because all _DEF under completeTU gate,
+  /* now do not need FIO_WEAK because all _DEF under completeTU gate,          \
    * deleted to see once-silent link issues explicitly not only on windows */  \
   size_t FIO_NAME(fio___leak_counter, name)(size_t i) {                        \
     static volatile size_t counter = 0;                                        \
@@ -5775,6 +6116,338 @@ FIO_IFUNC uint32_t fio_utf8_peek(const char *str) {
   char *tmp = (char *)(uintptr_t)str;
   return fio_utf8_read(&tmp);
 }
+
+/* *****************************************************************************
+System memory allocation
+***************************************************************************** */
+
+#ifndef FIO_MEM_SYS_STATIC_SIZE_LOG
+/** Fixed backend capacity log2 (28 == 256 MiB), excluding bitmap/page padding.
+ * Used only with FIO_MEM_SYS_FORCE_STATIC or without a native backend.
+ * Must be at least FIO_MEM_PAGE_SIZE_LOG + 2 (4 pages). */
+#define FIO_MEM_SYS_STATIC_SIZE_LOG 28
+#endif
+
+/**
+ * Allocates zeroed, page-aligned system memory (`bytes` rounded up to pages).
+ *
+ * `alignment_log` requests `2^alignment_log` alignment (0 to 24; 0 means page).
+ *
+ * Returns NULL if `bytes` is 0 or on failure (sets `errno`).
+ */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log);
+/**
+ * Resizes memory from `fio_mem_sys_alloc`, keeping its existing data.
+ *
+ * `old_len` must be the length used to allocate `mem`. A NULL `mem` allocates;
+ * a zero `new_len` frees and returns NULL.
+ *
+ * Returns the (possibly moved) memory, or NULL on failure, leaving `mem` valid.
+ */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log);
+/** Frees memory from `fio_mem_sys_alloc`; `bytes` must be its current length.
+ */
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes);
+
+/* Implement system based allocation */
+#if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
+
+FIO_ASSERT_STATIC(FIO_MEM_PAGE_SIZE_LOG >= 3 && FIO_MEM_PAGE_SIZE_LOG <= 24 &&
+                      FIO_MEM_PAGE_SIZE_LOG < sizeof(size_t) * CHAR_BIT,
+                  "system page size log must be in range 3-24 and fit size_t");
+
+/* Overflow is failure, never an unrounded successful allocation. */
+FIO_IFUNC size_t fio___mem_sys_length(size_t bytes) {
+  const size_t mask = ((size_t)1 << FIO_MEM_PAGE_SIZE_LOG) - 1;
+  if (bytes > SIZE_MAX - mask) {
+    errno = ENOMEM;
+    return 0;
+  }
+  return (bytes + mask) & ~mask;
+}
+
+FIO_IFUNC _Bool fio___mem_sys_request(size_t *bytes, uint8_t alignment_log) {
+  if (alignment_log > 24) {
+    errno = EINVAL;
+    return 0;
+  }
+  const size_t original = *bytes;
+  *bytes = fio___mem_sys_length(original);
+  return !original || *bytes;
+}
+
+/* Word-sized copies, using core's byte-access helpers to avoid type-aliasing
+ * assumptions about caller data or the declared static backing byte array. */
+FIO_SFUNC void fio___mem_sys_copy(void *dest, const void *src, size_t bytes) {
+  for (size_t i = 0; i < bytes; i += sizeof(uint64_t))
+    fio_u2buf64u((uint8_t *)dest + i, fio_buf2u64u((const uint8_t *)src + i));
+}
+
+#if !defined(FIO_MEM_SYS_FORCE_STATIC) &&                                      \
+    (FIO_OS_POSIX ||                                                           \
+     __has_include("sys/mman.h")) /* POSIX `mmap` based alloc */
+#include <sys/mman.h>
+
+/* Mitigates MAP_ANONYMOUS not being defined on older versions of MacOS */
+#if !defined(MAP_ANONYMOUS)
+#if defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#else
+#define MAP_ANONYMOUS 0
+#endif /* defined(MAP_ANONYMOUS) */
+#endif /* FIO_MEM_SYS_ALLOC */
+
+/** Allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  void *result;
+  if (!fio___mem_sys_request(&bytes, alignment_log) || !bytes)
+    return NULL;
+  const size_t alignment_mask = (1ULL << alignment_log) - 1;
+  const size_t alignment_size = (1ULL << alignment_log);
+/* hope for the best? */
+#ifdef MAP_ALIGNED
+  result = mmap(NULL,
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_ALIGNED(alignment_log),
+                -1,
+                0);
+#else
+  result = mmap(NULL,
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0);
+#endif /* MAP_ALIGNED */
+  if (result == MAP_FAILED)
+    return (void *)NULL;
+  if (((uintptr_t)result & alignment_mask)) {
+    munmap(result, bytes);
+    if (bytes > SIZE_MAX - alignment_size) {
+      errno = ENOMEM;
+      return NULL;
+    }
+    result = mmap(NULL,
+                  bytes + alignment_size,
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS,
+                  -1,
+                  0);
+    if (result == MAP_FAILED) {
+      return (void *)NULL;
+    }
+    const uintptr_t offset =
+        (alignment_size - ((uintptr_t)result & alignment_mask));
+    if (offset) {
+      munmap(result, offset);
+      result = (void *)((uintptr_t)result + offset);
+    }
+    munmap((void *)((uintptr_t)result + bytes), alignment_size - offset);
+  }
+  return result;
+}
+
+/** Re-allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  void *result;
+  if (!mem)
+    return fio_mem_sys_alloc(new_len, alignment_log);
+  if (!new_len)
+    goto free_mem;
+  if (!fio___mem_sys_request(&new_len, alignment_log))
+    return NULL;
+  old_len = fio___mem_sys_length(old_len);
+  if (!old_len)
+    return NULL;
+  if (new_len > old_len) {
+#if defined(__linux__)
+    result = mremap(mem, old_len, new_len, 0);
+    if (result != MAP_FAILED)
+      return result;
+#endif
+    result = mmap((void *)((uintptr_t)mem + old_len),
+                  new_len - old_len,
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS,
+                  -1,
+                  0);
+    if (result == (void *)((uintptr_t)mem + old_len)) {
+      result = mem;
+    } else {
+      /* copy and free */
+      if (result != MAP_FAILED) /* free the misplaced attempt */
+        munmap(result, new_len - old_len);
+      result =
+          fio_mem_sys_alloc(new_len, alignment_log); /* allocate new memory */
+      if (!result) {
+        return (void *)NULL;
+      }
+      fio___mem_sys_copy(result, mem, old_len);
+      munmap(mem, old_len); /* free original memory */
+    }
+    return result;
+  }
+  if (old_len != new_len) /* remove dangling pages */
+    munmap((void *)((uintptr_t)mem + new_len), old_len - new_len);
+  return mem;
+
+free_mem:
+  fio_mem_sys_free(mem, old_len);
+  mem = NULL;
+  return NULL;
+}
+
+/* frees memory using `munmap`. */
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  if (!mem)
+    return;
+  bytes = fio___mem_sys_length(bytes);
+  if (bytes)
+    munmap(mem, bytes);
+}
+
+/* Windows Allocation */
+#elif !defined(FIO_MEM_SYS_FORCE_STATIC) && FIO_OS_WIN
+#include <memoryapi.h>
+
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  if (!mem)
+    return;
+  if (!VirtualFree(mem, 0, MEM_RELEASE))
+    FIO_LOG_ERROR("Memory address at %p couldn't be returned to the system",
+                  mem);
+  (void)bytes;
+}
+
+/** Allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  void *result;
+  if (!fio___mem_sys_request(&bytes, alignment_log) || !bytes)
+    return NULL;
+  if (bytes > SIZE_MAX / 4) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  size_t attempts = 0;
+  static uintptr_t next_alloc = 1;
+  static fio_lock_line_s hint_lock;
+  uintptr_t hint;
+  const uintptr_t alignment_rounder = (1ULL << alignment_log) - 1;
+  const uintptr_t alignment_mask = ~alignment_rounder;
+  do {
+    /* Only address-hint bookkeeping is shared, not the system call itself. */
+    fio_lock(&hint_lock.lock);
+    hint = (next_alloc + alignment_rounder) & alignment_mask;
+    next_alloc = hint + (bytes << 2);
+    fio_unlock(&hint_lock.lock);
+    result =
+        VirtualAlloc((void *)hint, (bytes << 2), MEM_RESERVE, PAGE_READWRITE);
+  } while (!result && (attempts++) < 1024);
+  if (result) {
+    void *const reserved = result;
+    result = VirtualAlloc(reserved, bytes, MEM_COMMIT, PAGE_READWRITE);
+    FIO_ASSERT_DEBUG(result, "couldn't commit memory after reservation?!");
+    if (!result) { /* release the reservation rather than leak it */
+      VirtualFree(reserved, 0, MEM_RELEASE);
+      errno = ENOMEM;
+    }
+  } else {
+    FIO_LOG_ERROR("Couldn't allocate memory from the system, error %zu."
+                  "\n\t%zu attempts with final address %p",
+                  (size_t)GetLastError(),
+                  attempts,
+                  (void *)hint);
+    errno = ENOMEM;
+  }
+  return result;
+}
+
+/** Re-allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  if (!mem)
+    return fio_mem_sys_alloc(new_len, alignment_log);
+  if (!new_len)
+    goto free_mem;
+  if (!fio___mem_sys_request(&new_len, alignment_log))
+    return NULL;
+  old_len = fio___mem_sys_length(old_len);
+  if (!old_len)
+    return NULL;
+  if (new_len > old_len) {
+    /* extend allocation */
+    void *tmp = VirtualAlloc((void *)((uintptr_t)mem + old_len),
+                             new_len - old_len,
+                             MEM_COMMIT,
+                             PAGE_READWRITE);
+    if (tmp)
+      return mem;
+    /* Alloc, Copy, Free... sorry... */
+    tmp = fio_mem_sys_alloc(new_len, alignment_log);
+    if (!tmp) {
+      FIO_LOG_ERROR("system realloc failed to allocate memory.");
+      return NULL;
+    }
+    fio___mem_sys_copy(tmp, mem, old_len);
+    fio_mem_sys_free(mem, old_len);
+    mem = tmp;
+  } else if (old_len > new_len) {
+    /* shrink allocation */
+    if (!VirtualFree((void *)((uintptr_t)mem + new_len),
+                     old_len - new_len,
+                     MEM_DECOMMIT))
+      FIO_LOG_ERROR("failed to decommit memory range @ %p.", mem);
+  }
+  return mem;
+free_mem:
+  fio_mem_sys_free(mem, old_len);
+  mem = NULL;
+  return NULL;
+}
+
+#else /* FIO_OS_POSIX / FIO_OS_WIN => unknown...? */
+
+/* The implementation TU owns the fixed backend's single arena. */
+FIO_ASSERT_STATIC(FIO_MEM_SYS_STATIC_SIZE_LOG >= FIO_MEM_PAGE_SIZE_LOG &&
+                      FIO_MEM_SYS_STATIC_SIZE_LOG < sizeof(size_t) * CHAR_BIT,
+                  "static memory size must hold pages and fit size_t");
+FIO_STATIC_PAGE_ALLOC_DEF(FIO_SFUNC,
+                          fio___mem_sys_static,
+                          FIO_MEM_PAGE_SIZE_LOG,
+                          ((size_t)1 << FIO_MEM_SYS_STATIC_SIZE_LOG))
+
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  return fio___mem_sys_static_alloc(
+      bytes,
+      (size_t)1 << (alignment_log < 24 ? alignment_log : 24));
+}
+
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  (void)fio___mem_sys_static_free(mem, bytes);
+}
+
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  return fio___mem_sys_static_realloc(
+      mem,
+      old_len,
+      new_len,
+      (size_t)1 << (alignment_log < 24 ? alignment_log : 24));
+}
+
+#endif /* FIO_OS_POSIX / FIO_OS_WIN */
+#endif /* extern */
 
 /* *****************************************************************************
 C++ extern end

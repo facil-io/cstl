@@ -136,7 +136,7 @@ static void fio___test_io_defer_task(void *u1, void *u2) {
 static void test_io_defer(void) {
   fio___test_io_defer_count = 0;
   fio_io_defer(fio___test_io_defer_task, (void *)0xA1, (void *)0xB2);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_defer_count == 1, "deferred task should run once");
   FIO_ASSERT(fio___test_io_defer_u1 == (void *)0xA1, "defer udata1 mismatch");
   FIO_ASSERT(fio___test_io_defer_u2 == (void *)0xB2, "defer udata2 mismatch");
@@ -144,7 +144,7 @@ static void test_io_defer(void) {
   fio___test_io_defer_count = 0;
   for (int i = 0; i < 5; ++i)
     fio_io_defer(fio___test_io_defer_task, NULL, NULL);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_defer_count == 5, "five deferred tasks should run");
   fprintf(stderr, "* fio_io_defer: OK\n");
 }
@@ -188,20 +188,20 @@ static void test_io_write2_null_io_ownership(void) {
   /* Without `copy`, the fd is owned by write2 and closed on error. */
   fd = fio___test_io_write2_tmp_fd();
   fio_io_write2(NULL, .fd = fd, .len = 4);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(!fio___test_io_write2_fd_is_open(fd),
              "NULL IO: fd without copy must be closed");
 
   fd = fio___test_io_write2_tmp_fd();
   fio_io_sendfile(NULL, fd, 0, 4);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(!fio___test_io_write2_fd_is_open(fd),
              "NULL IO: fio_io_sendfile must close the fd on error");
 
   /* With `copy`, the fd stays caller-owned (also when `dealloc` is set). */
   fd = fio___test_io_write2_tmp_fd();
   fio_io_write2(NULL, .fd = fd, .len = 4, .copy = 1);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_write2_fd_is_open(fd),
              "NULL IO: fd with copy must stay open");
   close(fd);
@@ -212,7 +212,7 @@ static void test_io_write2_null_io_ownership(void) {
                 .len = 4,
                 .copy = 1,
                 .dealloc = fio___test_io_write2_dealloc);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_write2_fd_is_open(fd),
              "NULL IO: fd with copy (and dealloc) must stay open");
   close(fd);
@@ -225,7 +225,7 @@ static void test_io_write2_null_io_ownership(void) {
                 .buf = buf,
                 .len = sizeof(buf),
                 .dealloc = fio___test_io_write2_dealloc);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_write2_dealloc_count == 1 &&
                  fio___test_io_write2_dealloc_arg == buf,
              "NULL IO: buffer dealloc must run once with the buffer");
@@ -625,7 +625,7 @@ static void test_io_connect_invalid_host(void) {
   /* Failure teardown is deferred to the IO queue. Drain it so the deferred
    * fio___connecting_on_close runs on_failed and releases the connecting
    * state before the assertions below. */
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_invalid_host_failed_count == 1,
              "invalid-host on_failed should run exactly once (got %d)",
              fio___test_io_invalid_host_failed_count);
@@ -716,7 +716,7 @@ static void test_io_tls_settings_transfer(void) {
                              .protocol = &pr,
                              .tls = fio_io_tls_dup(tls)),
              "failed TLS build must fail connect");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio_io_tls_references(tls) == 1,
              "failed connect build must release its TLS settings reference");
   FIO_LOG_LEVEL_SET(log_level);
@@ -765,7 +765,7 @@ static void test_io_connect_verify(void) {
     FIO_ASSERT(!io,
                "verify (%s): failed TLS build should fail connect",
                cases[i].desc);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(tls->trust_sys == cases[i].expect_sys,
                "verify (%s): system trust should be %d",
                cases[i].desc,
@@ -782,7 +782,7 @@ static void test_io_connect_verify(void) {
                                 .timeout = 100,
                                 .verify = 1);
   FIO_ASSERT(!io, "verify (plain): invalid host should fail");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_LOG_LEVEL_SET(log_level);
   FIO_ASSERT(!FIO_LEAK_COUNTER_COUNT(fio___io_connecting_s),
              "verify: connecting state should be cleaned up");
@@ -833,8 +833,8 @@ static void test_io_tls_must(void) {
                                 .tls = tls); /* the call owns `tls` */
   FIO_ASSERT(!io, "TLS connect with a NULL context must fail");
   FIO_ASSERT(!fio___test_io_must_failed, "on_failed runs on the IO queue");
-  fio_queue_perform_all(fio_io_queue());
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_must_failed == 1, "TLS connect: on_failed once");
   FIO_LOG_LEVEL_SET(log_level);
 
@@ -847,7 +847,7 @@ static void test_io_tls_must(void) {
   FIO_ASSERT(l && !fio_io_listener_is_tls(l), "non-TLS listen should work");
   FIO_ASSERT(!fio___test_io_must_stopped, "non-TLS listen: early on_stop");
   fio_io_listen_stop(l);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_io_must_stopped == 1, "non-TLS listen: on_stop");
 #if FIO_OS_POSIX
   fio_socket_i srv =
@@ -864,10 +864,10 @@ static void test_io_tls_must(void) {
                       .on_failed = fio___test_io_must_on_failed);
   FIO_ASSERT(io, "non-TLS connect with a NULL context should work");
   fio_io_dup(io);
-  fio_queue_perform_all(fio_io_queue()); /* attach */
+  fio___io_queue_perform_all(); /* attach */
   fio_io_close_now(io);
   fio_io_free(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_sock_close(srv);
   FIO_ASSERT(fio___test_io_must_failed <= 1, "non-TLS connect: on_failed");
 #endif
@@ -958,7 +958,7 @@ static void test_io_connect_early_read(void) {
              "early-read server write failed");
 
   /* Attach the temporary protocol without polling for readiness events. */
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio_io_protocol(io) != &fio___test_io_early.protocol,
              "early-read test setup promoted the client too soon");
   FIO_ASSERT(fio_sock_wait_io(fio_io_fd(io), POLLIN, 1000) & POLLIN,
@@ -977,7 +977,7 @@ static void test_io_connect_early_read(void) {
 
   fio_io_close_now(io);
   fio_io_free(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_sock_close(peer);
   fio_sock_close(listener);
   FIO_ASSERT(!fio___test_io_early.failed,
@@ -1974,7 +1974,7 @@ static void test_io_close_write_order(void) {
     fio_io_s *io = fio_io_attach_fd(fds[0], &protocol, NULL, NULL);
     FIO_ASSERT(io, "close ordering attach failed");
     fio_io_dup(io); /* observation reference after graceful close */
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     /* A ready task for earlier output may precede an accepted final write. */
     fio___io_poll_on_ready_schd(io);
     fio_io_write(io, "tail", 4);
@@ -1983,7 +1983,7 @@ static void test_io_close_write_order(void) {
       FIO_ASSERT(!fio_io_is_open(io), "pending graceful close must report closed");
       fio_io_close(io); /* repeated close must be harmless */
     }
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(!!fio_io_is_open(io) == !closing,
                "dirty writes must not close an IO without a close request");
     char buf[8];
@@ -1991,11 +1991,11 @@ static void test_io_close_write_order(void) {
     FIO_ASSERT(len == 4 && !FIO_MEMCMP(buf, "tail", 4),
                "earlier ready task must not discard final accepted write");
     fio_io_close(io); /* close dirty-only control, or repeat after draining */
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(!(io->flags & FIO___IO_FLAG_OPEN),
                "graceful close must finish after write tasks drain");
     fio_io_free(io);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(fio_sock_read(fds[1], buf, sizeof(buf)) == 0 &&
                    test_io_close_order_calls == closing + 1,
                "close ordering must deliver EOF and one close callback");
@@ -2037,14 +2037,15 @@ static void test_io_stale_tick(void) {
   int64_t now = fio_time_milli();
   FIO___IO.tick = now - stale;
   FIO___IO.time_ms = fio_time2milli(fio_time_real()) - stale;
-  uint32_t queued = fio_queue_count(fio_io_queue());
+  FIO_ASSERT(fio_queue_is_empty(fio_io_queue()),
+             "stale tick test needs an empty IO queue");
   for (int i = 0; i < 64; ++i)
     FIO_ASSERT(fio_io_last_tick() >= now,
                "fio_io_last_tick must be fresh while stopped");
   FIO_ASSERT(fio_io_last_tick_time() >=
                  fio_time2milli(fio_time_real()) - (stale / 2),
              "fio_io_last_tick_time must be fresh while stopped");
-  FIO_ASSERT(fio_queue_count(fio_io_queue()) == queued,
+  FIO_ASSERT(fio_queue_is_empty(fio_io_queue()),
              "stopped tick reads must not queue update tasks");
 
   FIO___IO.tick = now - stale;
@@ -2064,10 +2065,10 @@ static void test_io_stale_tick(void) {
   FIO_ASSERT(io->active >= now,
              "IO attached while stopped must start its timeout from now");
   fio_io_dup(io);
-  fio_queue_perform_all(fio_io_queue()); /* attach */
+  fio___io_queue_perform_all(); /* attach */
   fio_io_close_now(io);
   fio_io_free(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   close(sv[1]);
 #endif
   fprintf(stderr, "* stale tick refreshed while stopped: OK\n");

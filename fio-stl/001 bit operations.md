@@ -108,7 +108,7 @@ size_t fio_lsb_index_unsafe(uint64_t i);
 size_t fio_msb_index_unsafe(uint64_t i);
 ```
 
-Same as above but assume `i != 0`; calling them with `0` is undefined behavior. They use `__builtin_ctzll`/`__builtin_clzll` when available and fall back to `fio___single_bit_index_unsafe` — a `switch` over 64 power-of-two constants — otherwise.
+Same as above but assume `i != 0`; calling them with `0` is undefined behavior. They use `__builtin_ctzll`/`__builtin_clzll` when available and fall back to a portable implementation otherwise.
 
 ## Byte detection in vectors
 

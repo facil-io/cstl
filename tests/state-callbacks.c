@@ -47,7 +47,7 @@ int main(void) {
   FIO_ASSERT(!fio_thread_cond_init(&init_cond), "fio_thread_cond_init failed");
   /* Force a late registration during snapshot dispatch, not during setup. */
   fio___state_init_phase = 0;
-  FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER] = FIO_LOCK_INIT;
+  FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER].lock = FIO_LOCK_INIT;
   fio_state_callback_add(FIO_CALL_ON_INITIALIZE,
                          state_test_block_initialize, NULL);
   FIO_ASSERT(!fio_thread_create(&thread, state_test_initialize, NULL),

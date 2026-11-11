@@ -1462,7 +1462,7 @@ static void test_websocket_connect_wrapper(void) {
       /* teardown: close the IO and drain the deferred tasks (reactor-less
          equivalents of the reactor's close path). */
       fio_io_close(io);
-      fio_queue_perform_all(fio_io_queue());
+      fio___io_queue_perform_all();
     }
   }
 
@@ -1512,7 +1512,7 @@ static void test_websocket_connect_wrapper(void) {
     /* the deferred protocol switch attaches the WS protocol (on_open) and
        tears everything down; the WS controller frees the connection in a
        single pass, so no balancing reference is required here */
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(test_ws_rec_on_open_calls == 1 && test_ws_rec_on_open_h == h,
                "acceptance: on_open should fire once the WS protocol "
                "attaches (got %d)",
@@ -1545,7 +1545,7 @@ static void test_websocket_connect_wrapper(void) {
     /* drive the client completion seam directly */
     fio___http_on_http_client(h, NULL);
     /* the queued user callback frees the handle when drained */
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(test_ws_rec_on_http_calls == 1 && test_ws_rec_on_http_h == h,
                "rejection: on_http should fire once with the response "
                "handle (got %d)",
@@ -1554,7 +1554,7 @@ static void test_websocket_connect_wrapper(void) {
                "rejection: on_open must not fire for a non-101 response");
     /* the IO outlived the handle; close it and drain the close path */
     fio_io_close(io);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
   }
 
   fio_io_listen_stop((fio_io_listener_s *)l);
@@ -1728,7 +1728,7 @@ static void test_static_compress_attached_readonly(void) {
             "as root)\n");
     chmod(dir, 0755);
     fio_io_close(io);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_io_listen_stop((fio_io_listener_s *)l);
     test_static_tree_cleanup(dir);
     return;
@@ -1800,7 +1800,7 @@ static void test_static_compress_attached_readonly(void) {
   /* teardown: close the client connection, then restore perms and clean
      up. */
   fio_io_close(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_io_listen_stop((fio_io_listener_s *)l);
   chmod(dir, 0755);
   test_static_tree_cleanup(dir);
@@ -2451,7 +2451,7 @@ static void test_http_client_limits_and_status_lines(void) {
   fio_io_start(0);
   test_climits.active = 0;
   fio_io_listen_stop(l);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
 
   FIO_ASSERT(!test_climits.sent_response,
              "client limits: the client sent a status line to the server");
@@ -2897,7 +2897,7 @@ static void test_http_server_close_pipeline(void) {
     fio_io_start(0);
     test_http_close.active = 0;
     fio_io_listen_stop((fio_io_listener_s *)l);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(!test_http_close.connect_failed,
                "%s: asynchronous connect failed",
@@ -3445,7 +3445,7 @@ static void test_http_server_h1_framing(void) {
     fio_io_start(0);
     test_h1f.active = 0;
     fio_io_listen_stop((fio_io_listener_s *)l);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(!test_h1f.connect_failed && !test_h1f.overflow,
                "%s: connect / capture failure",
@@ -3568,7 +3568,7 @@ static void test_http_server_body_limit_rejections(void) {
     fio_io_start(0);
     test_h1f.active = 0;
     fio_io_listen_stop((fio_io_listener_s *)l);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(!test_h1f.connect_failed && !test_h1f.overflow,
                "%s: connect / capture failure",
@@ -3651,7 +3651,7 @@ static void test_http_server_body_store_failure(void) {
   fio_io_start(0);
   test_h1f.active = 0;
   fio_io_listen_stop((fio_io_listener_s *)l);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   test_tmpdir_restore(old_tmpdir);
   free(request);
 

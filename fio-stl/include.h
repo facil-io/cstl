@@ -94,6 +94,9 @@
 #ifdef FIO_STR
 #include "011 string core.h"
 #endif
+#ifdef FIO_QUEUE
+#include "011 queue.h"
+#endif
 
 #ifdef FIO_DATA
 #include "012 data.h"
@@ -117,9 +120,6 @@
 
 #ifdef FIO_STREAM
 #include "102 stream.h"
-#endif
-#ifdef FIO_QUEUE
-#include "102 queue.h"
 #endif
 
 #ifdef FIO_MD2HTML
@@ -178,6 +178,10 @@
 
 #ifdef FIO_MLKEM
 #include "156 mlkem.h"
+#endif
+
+#ifdef FIO_MLDSA
+#include "156 mldsa.h"
 #endif
 
 #ifdef FIO_X509

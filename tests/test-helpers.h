@@ -46,7 +46,7 @@ static void poison_stack(void *ignr_) {
      /dev/urandom on Windows) the 0xA0 fill above remains. */
   (void)fio_rand_bytes_secure(buf, FIO___STACK_POISON_LENGTH);
   FIO_COMPILER_GUARD;
-  fio_trylock(buf);
+  (void)fio_atomic_or(buf, (uint8_t)1); /* an atomic write keeps `buf` alive */
   FIO_LOG_DDEBUG2("(%d) Stack Poisoned: %zu Kb",
                   getpid(),
                   (size_t)(FIO___STACK_POISON_LENGTH >> 10));

@@ -19,12 +19,28 @@ Copyright and License: see header file (000 copyright.h) or top of file
 The IO Reactor Cycle (the actual work)
 ***************************************************************************** */
 
-/* The first stop signal requests graceful shutdown; the second forces exit.
+/* The first stop signal requests graceful shutdown; a later one forces exit.
+ * Stop signals arriving within FIO___IO_SIGNAL_COLLAPSE_MS of the first are
+ * collapsed into it: on CTRL+C a worker receives the terminal's SIGINT and,
+ * moments later, the master's SIGTERM - one stop request, not an emergency.
  * Logging and shutdown run on the reactor thread, not in the handler. */
+#ifndef FIO___IO_SIGNAL_COLLAPSE_MS
+#define FIO___IO_SIGNAL_COLLAPSE_MS 100
+#endif
 static unsigned fio___io_signal_stopping;
+static int64_t fio___io_signal_stopping_at;
 static void fio___io_signal_stop(int sig, void *flg) {
-  if (fio_atomic_or(&fio___io_signal_stopping, 1U))
-    _exit(128 + sig);
+  int64_t now = fio_time_milli(); /* clock_gettime is async-signal-safe */
+  if (!fio_atomic_or(&fio___io_signal_stopping, 1U)) {
+    fio_atomic_store(&fio___io_signal_stopping_at, now);
+    return;
+  }
+  /* 0: the first handler hasn't stored its time yet (concurrent signals) */
+  int64_t first;
+  fio_atomic_load(first, &fio___io_signal_stopping_at);
+  if (!first || now - first < FIO___IO_SIGNAL_COLLAPSE_MS)
+    return;
+  _exit(128 + sig);
   (void)flg;
 }
 
@@ -68,7 +84,7 @@ FIO_SFUNC void fio___io_tick(int max_timeout) {
   static size_t performed_idle = 0;
   FIO___IO_ASSERT_IO_THREAD();
   int timeout = fio___io_queue_timers();
-  if (fio_queue_count(&FIO___IO.queue))
+  if (!fio___io_queue_is_empty())
     timeout = 0;
   if (timeout > max_timeout)
     timeout = max_timeout;
@@ -89,10 +105,8 @@ FIO_SFUNC void fio___io_run_async_as_sync(void *ignr_1, void *ignr_2) {
   (void)ignr_1, (void)ignr_2;
   unsigned repeat = 0;
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, pos) {
-    fio_queue_task_s t = fio_queue_pop(&pos->queue);
-    if (!t.fn)
+    if (fio_queue_perform(&pos->queue))
       continue;
-    t.fn(t.udata1, t.udata2);
     repeat = 1;
   }
   if (repeat)
@@ -136,7 +150,7 @@ FIO_SFUNC void fio___io_shutdown(void) {
                  fio___io_shutdown_task,
                  (void *)(intptr_t)shutdown_start,
                  NULL);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   /* in case of timeout, force close remaining connections. */
   connected = 0;
   FIO_LIST_EACH(fio_io_protocol_s,
@@ -153,7 +167,7 @@ FIO_SFUNC void fio___io_shutdown(void) {
                  connected);
   (void)connected; /* if no logger */
   /* perform remaining tasks. */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 }
 
 FIO_SFUNC FIO___TSAN_AVOID void fio___io_work_task(void *ignr_1, void *ignr_2) {
@@ -176,7 +190,7 @@ FIO_SFUNC void fio___io_work(int is_worker) {
   if (fio_io_is_master())
     fio_state_callback_force(FIO_CALL_PRE_START);
   /* Performing the queued tasks will spawn any workers waiting to be spawned */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   if (is_worker) {
     fio_state_callback_force(FIO_CALL_ON_START);
   }
@@ -187,7 +201,7 @@ FIO_SFUNC void fio___io_work(int is_worker) {
 
   fio_queue_push(&FIO___IO.queue, fio___io_work_task, NULL, NULL);
   FIO___IO_FLAG_SET(&FIO___IO, FIO___IO_FLAG_CYCLING);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO___IO_FLAG_UNSET(&FIO___IO, FIO___IO_FLAG_CYCLING);
 
   fio___io_shutdown();
@@ -205,9 +219,9 @@ FIO_SFUNC void fio___io_work(int is_worker) {
   }
   FIO___LOCK_UNLOCK(FIO___IO.lock);
 
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_state_callback_force(FIO_CALL_ON_STOP);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO___IO.workers = 0;
 }
 
@@ -282,10 +296,7 @@ static void *fio___io_worker_sentinel(void *pid_data) {
                     FIO___IO.pid,
                     sentinal.pid);
     fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)1);
-    fio_queue_push_urgent(fio_io_queue(),
-                          fio___io_spawn_workers_task,
-                          NULL,
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
   }
 #else /* Non POSIX? no `fork`? no fio_thread_waitpid? */
   FIO_ASSERT(
@@ -341,7 +352,7 @@ is_worker_process:
       fio_io_close_now(io);
     }
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   /* TODO: keep? */
 
   FIO_LOG_INFO("(%d) worker starting up.", fio_io_pid());
@@ -349,9 +360,9 @@ is_worker_process:
   if (FIO___IO.stop)
     goto skip_work;
   fio_state_callback_force(FIO_CALL_IN_CHILD);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_state_callback_force(FIO_CALL_AFTER_FORK);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio___io_work(1);
   FIO_LOG_INFO("(%d) worker exiting.", fio_io_pid());
   exit(0);
@@ -379,7 +390,7 @@ static void fio___io_spawn_workers_task(void *ignr_1, void *ignr_2) {
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, q) {
     fio___io_async_stop(q);
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 
   /* perform forking procedure with the stop flag reset. */
   fio_atomic_and_fetch(&FIO___IO.stop, 1);
@@ -417,10 +428,7 @@ SFUNC void fio_io_add_workers(int workers) {
   if (!workers || !fio_io_is_master())
     return;
   fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)fio_io_workers(workers));
-  fio_queue_push_urgent(&FIO___IO.queue,
-                        fio___io_spawn_workers_task,
-                        NULL,
-                        NULL);
+  fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
 }
 
 /** Starts the IO reactor, using optional `workers` processes. Will BLOCK! */
@@ -432,6 +440,7 @@ SFUNC void fio_io_start(int workers) {
   fio_sock_maximize_limits(0);
 
   fio_atomic_and(&fio___io_signal_stopping, 0U);
+  fio_atomic_store(&fio___io_signal_stopping_at, (int64_t)0);
   FIO_ASSERT(!fio_signal_monitor(.sig = SIGINT,
                                  .callback = fio___io_signal_stop,
                                  .immediate = 1),
@@ -467,7 +476,7 @@ SFUNC void fio_io_start(int workers) {
     FIO_LOG_ERROR("couldn't stop monitoring SIGTERM");
   if (FIO___IO.restart_signal && fio_signal_forget(FIO___IO.restart_signal))
     FIO_LOG_ERROR("couldn't stop monitoring restart signal");
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 }
 
 /** Returns the number or workers the IO reactor will actually run. */
@@ -510,10 +519,7 @@ FIO_SFUNC void fio___io_restart(void *workers_, void *ignr_) {
         workers);
     fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)workers);
     /* schedule workers to spawn - won't run until we return from function. */
-    fio_queue_push_urgent(fio_io_queue(),
-                          fio___io_spawn_workers_task,
-                          NULL,
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
   } else {
     FIO_LOG_INFO(
         "(%d) shutting down existing workers and switching to single mode.",
@@ -612,7 +618,7 @@ static void fio___io_listen_free(void *l_) {
                  fio_thread_getpid(),
                  (int)l->url_len,
                  l->url);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO_LEAK_COUNTER_ON_FREE(fio_io_listen);
   FIO_MEM_FREE_(l, sizeof(*l) + l->url_len + 1);
 }

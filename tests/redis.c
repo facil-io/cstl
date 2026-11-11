@@ -1025,7 +1025,7 @@ static void test_redis_release_thread(void) {
   fio_state_callback_add(FIO_CALL_ON_START, test_redis_release_on_start, NULL);
   fio_io_start(0);
   fio_state_callback_remove(FIO_CALL_ON_START, test_redis_release_on_start, NULL);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fprintf(stderr, "* Redis direct / main-task / worker-task release: OK\n");
 }
 
@@ -1874,7 +1874,7 @@ static void test_push_capture_max_batch(void) {
    * drain pattern as tests/io.c). A non-NULL io placeholder passes its
    * gate; the clean remaining frames never touch it. */
   r->conn.io = (fio_io_s *)r;
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   r->conn.io = NULL;
   FIO_ASSERT(pub_log.count == 130,
              "continuation should process the deferred frames: %zu",

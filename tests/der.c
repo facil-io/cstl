@@ -214,24 +214,24 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_parse_oid)(void) {
   FIO_ASSERT(len > 0, "OID stringify failed");
   FIO_ASSERT(!FIO_MEMCMP(oid_buf, "1.2.840.113549.1.1.11", (size_t)len),
              "SHA256-RSA OID mismatch");
-  FIO_ASSERT(fio___der_oid_eq(fio___der_oid_value(&elem),
+  FIO_ASSERT(fio_der_oid_eq(fio_der_oid_value(&elem),
                               FIO_X509_OID_SHA256_WITH_RSA),
              "SHA256-RSA oid value/eq failed");
-  FIO_ASSERT(!fio___der_oid_eq(fio___der_oid_value(&elem),
+  FIO_ASSERT(!fio_der_oid_eq(fio_der_oid_value(&elem),
                                FIO_X509_OID_ED25519),
              "different OID should not match");
 
   FIO_ASSERT(fio_der_parse(&elem, test_oid_secp256r1,
                             sizeof(test_oid_secp256r1)) &&
-                 fio___der_oid_eq(fio___der_oid_value(&elem),
+                 fio_der_oid_eq(fio_der_oid_value(&elem),
                                   FIO_X509_OID_SECP256R1),
              "secp256r1 OID failed");
   FIO_ASSERT(fio_der_parse(&elem, test_oid_cn, sizeof(test_oid_cn)) &&
-                 fio___der_oid_eq(fio___der_oid_value(&elem),
+                 fio_der_oid_eq(fio_der_oid_value(&elem),
                                   FIO_X509_OID_COMMON_NAME),
              "CN OID failed");
   FIO_ASSERT(fio_der_parse(&elem, test_oid_ed25519, sizeof(test_oid_ed25519))
-                 && fio___der_oid_eq(fio___der_oid_value(&elem),
+                 && fio_der_oid_eq(fio_der_oid_value(&elem),
                                       FIO_X509_OID_ED25519),
              "Ed25519 OID failed");
 
@@ -243,8 +243,8 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_parse_oid)(void) {
     FIO_ASSERT(fio_der_parse(&e1, oid_short, sizeof(oid_short)) &&
                    fio_der_parse(&e2, oid_long, sizeof(oid_long)),
                "padding-ambiguity OIDs parse failed");
-    FIO_ASSERT(!fio___der_oid_eq(fio___der_oid_value(&e1),
-                                 fio___der_oid_value(&e2)),
+    FIO_ASSERT(!fio_der_oid_eq(fio_der_oid_value(&e1),
+                                 fio_der_oid_value(&e2)),
                "zero-padding must not make different OIDs equal");
   }
 
@@ -256,11 +256,11 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_parse_oid)(void) {
     fio_der_element_s huge;
     FIO_ASSERT(fio_der_parse(&huge, oid_huge, sizeof(oid_huge)),
                "oversized OID parse failed");
-    fio_u128 v = fio___der_oid_value(&huge);
+    fio_u128 v = fio_der_oid_value(&huge);
     FIO_ASSERT(v.u8[15] == 0xFF, "oversized OID must become never-match");
-    FIO_ASSERT(!fio___der_oid_eq(v, FIO_X509_OID_SHA256_WITH_RSA),
+    FIO_ASSERT(!fio_der_oid_eq(v, FIO_X509_OID_SHA256_WITH_RSA),
                "oversized OID must not match any constant");
-    FIO_ASSERT(!fio___der_oid_eq(fio___der_oid_value(NULL),
+    FIO_ASSERT(!fio_der_oid_eq(fio_der_oid_value(NULL),
                                  FIO_X509_OID_SHA256_WITH_RSA),
                "NULL element must not match any constant");
   }
@@ -365,7 +365,7 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_nested)(void) {
   fio_der_iterator_init(&it, &inner);
   FIO_ASSERT(!fio_der_iterator_next(&it, &elem) &&
                  fio_der_is_tag(&elem, FIO_DER_OID) &&
-                 fio___der_oid_eq(fio___der_oid_value(&elem),
+                 fio_der_oid_eq(fio_der_oid_value(&elem),
                                   FIO_X509_OID_COMMON_NAME),
              "nested OID failed");
   FIO_ASSERT(!fio_der_iterator_next(&it, &elem) &&
@@ -473,26 +473,26 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_encode_oid)(void) {
   fio_der_element_s elem;
   char oid_buf[128];
 
-  size_t len = fio___der_encode_oid(buf, FIO_X509_OID_SHA256_WITH_RSA);
+  size_t len = fio_der_encode_oid(buf, FIO_X509_OID_SHA256_WITH_RSA);
   FIO_ASSERT(len == sizeof(test_oid_sha256_rsa) &&
                  !FIO_MEMCMP(buf, test_oid_sha256_rsa, len),
              "OID encode bytes mismatch");
   FIO_ASSERT(fio_der_parse(&elem, buf, len) &&
-                 fio___der_oid_eq(fio___der_oid_value(&elem),
+                 fio_der_oid_eq(fio_der_oid_value(&elem),
                                   FIO_X509_OID_SHA256_WITH_RSA),
              "OID encode round-trip failed");
   FIO_ASSERT(fio_der_parse_oid(&elem, oid_buf, sizeof(oid_buf)) > 0 &&
                  !FIO_MEMCMP(oid_buf, "1.2.840.113549.1.1.11", 21),
              "OID encode round-trip dot-string failed");
 
-  len = fio___der_encode_oid(buf, FIO_X509_OID_ED25519);
+  len = fio_der_encode_oid(buf, FIO_X509_OID_ED25519);
   FIO_ASSERT(len > 0 && fio_der_parse(&elem, buf, len) &&
-                 fio___der_oid_eq(fio___der_oid_value(&elem),
+                 fio_der_oid_eq(fio_der_oid_value(&elem),
                                   FIO_X509_OID_ED25519),
              "Ed25519 OID encode round-trip failed");
 
   /* Invalid (never-match) value cannot be encoded */
-  FIO_ASSERT(fio___der_encode_oid(buf, fio___der_oid_value(NULL)) == 0,
+  FIO_ASSERT(fio_der_encode_oid(buf, fio_der_oid_value(NULL)) == 0,
              "invalid OID value must not encode");
 }
 
@@ -500,7 +500,7 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_encode_oid)(void) {
 OID Registry Round-Trip Test (T026)
 *****************************************************************************
 
-Every FIO_X509_OID_* constant is encoded to a TLV with fio___der_encode_oid,
+Every FIO_X509_OID_* constant is encoded to a TLV with fio_der_encode_oid,
 parsed back with fio_der_parse_oid, and the resulting dot string must equal
 the registry dot string (`bun ./ai-tools/oid-table.js table`). This catches
 registry/define drift.
@@ -555,14 +555,14 @@ FIO_SFUNC void FIO_NAME_TEST(stl, der_oid_registry_round_trip)(void) {
   char dot_buf[128];
 
   for (size_t i = 0; i < sizeof(registry) / sizeof(registry[0]); ++i) {
-    size_t len = fio___der_encode_oid(buf, registry[i].oid);
+    size_t len = fio_der_encode_oid(buf, registry[i].oid);
     FIO_ASSERT(len > 0, "registry OID encode failed");
 
     fio_der_element_s elem;
     FIO_ASSERT(fio_der_parse(&elem, buf, len), "registry OID reparse failed");
 
     /* Binary value round-trips exactly (u64-lane ==, no memcmp) */
-    FIO_ASSERT(fio___der_oid_eq(fio___der_oid_value(&elem), registry[i].oid),
+    FIO_ASSERT(fio_der_oid_eq(fio_der_oid_value(&elem), registry[i].oid),
                "registry OID value round-trip mismatch");
 
     /* Dot string matches the registry entry */

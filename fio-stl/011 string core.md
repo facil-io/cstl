@@ -207,7 +207,7 @@ Useful for values that arrive as text (query strings, form fields). Keep the ori
 #### `fio_string_printf`
 
 ```c
-SFUNC FIO___PRINTF_STYLE(3, 0) int fio_string_printf(
+SFUNC int fio_string_printf(
     fio_str_info_s *dest,
     fio_string_realloc_fn reallocate,
     const char *format,
@@ -219,7 +219,7 @@ Appends formatted output, growing the buffer as needed.
 #### `fio_string_vprintf`
 
 ```c
-SFUNC FIO___PRINTF_STYLE(3, 0) int fio_string_vprintf(
+SFUNC int fio_string_vprintf(
     fio_str_info_s *dest,
     fio_string_realloc_fn reallocate,
     const char *format,

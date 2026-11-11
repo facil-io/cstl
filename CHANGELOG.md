@@ -1,5 +1,59 @@
 # Change Log
 
+### 0.8.6 - upcoming
+
+**BREAK**: (`core`) `fio_lock_i` is now a word-sized lock (`volatile size_t`, was `unsigned char`), so structs embedding a lock grow and change layout. `fio_trylock` and `fio_unlock` now return `bool` (`fio_unlock` returns non-zero if the lock wasn't held).
+
+**BREAK**: (`core`) removes the group (sub-lock) API, which the library itself never used: `FIO_LOCK_SUBLOCK`, `fio_trylock_group`, `fio_lock_group`, `fio_unlock_group`, `fio_trylock_full`, `fio_lock_full`, `fio_unlock_full` and `fio_is_group_locked`. Use a separate `fio_lock_i` per resource instead.
+
+**BREAK**: (`core`) `fio_atomic_load` is now an acquire load (it was sequentially consistent). Code that relies on a load not moving before an earlier store must use a full atomic operation (e.g., `fio_atomic_or(p, 0)`).
+
+**API**: (`core`) adds `fio_atomic_store` (a release store), `FIO_CACHE_LINE_SIZE` and `fio_lock_line_s`, a lock filling its own aligned cache line. A contended lock should sit in its own cache line, so threads waiting for it don't slow down access to nearby data: use `fio_lock_line_s` for static / global locks, and keep embedded locks away from frequently written fields.
+
+**BREAK**: (`queue`) `FIO_QUEUE` is a new MPMC task queue (`fio-stl/011 queue.h`) that replaces the previous queue. `fio_queue_s` is larger (producers and consumers use separate cache lines), and queues are meant to be allocated statically or embedded in long-lived objects, so `fio_queue_new` and `fio_queue_free` are removed (use `fio_queue_init` / `FIO_QUEUE_STATIC_INIT` and `fio_queue_destroy`). Also removed:
+- `fio_queue_push_urgent`: use a second queue and perform it first.
+- `fio_queue_count`: use `fio_queue_is_empty`.
+- `fio_queue_pop`: use `fio_queue_perform` or `fio_queue_perform_try`.
+- `FIO_QUEUE_TASKS_PER_ALLOC`: see `FIO_QUEUE_RESERVED_TASK_COUNT`.
+
+The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker per worker group, and woken workers wake others while tasks remain.
+
+**API**: (`queue`) adds `fio_queue_is_empty`, `fio_queue_perform_try`, `FIO_QUEUE_RESERVED_TASK_COUNT` (the size of the static task pool shared by all queues, default 524288 tasks) and `FIO_QUEUE_DYNAMIC_ALLOC` (if true, the default, tasks are allocated from the heap when the static pool is exhausted; otherwise such a push fails).
+
+**API**: (`der`) adds `fio_der_oid_value`, `fio_der_oid_eq` and `fio_der_encode_oid`, so OIDs can be compared against the `FIO_X509_OID_*` constants (and encoded) without dot-string parsing.
+
+**API**: (`mldsa`) adds `FIO_MLDSA`, pure ML-DSA-44 signatures (FIPS 204): `fio_mldsa44_keypair`, `fio_mldsa44_keypair_derand`, `fio_mldsa44_public_key` (derives the public key from an expanded secret key and checks its t0 / tr consistency), `fio_mldsa44_sign` (hedged) and `fio_mldsa44_verify`, with optional context strings.
+- Selecting `FIO_MLDSA` pulls in only SHAKE and the RNG; `FIO_CRYPTO` includes it.
+- No heap is used: work happens in a static pool of four scratch slots, which are wiped after use, and a call fails at once when all slots are busy.
+- During development the module passed the pinned ACVP-Server and Wycheproof ML-DSA-44 vectors. This is not a CAVP validation, and no constant-time guarantee is made.
+- `tests/mldsa-acvp` re-checks 40 pinned NIST ACVP-Server records offline (all 25 keyGen, 9 sigGen, 6 sigVer). They come from the test-only fixture `tests/nist-acvp/`, which is distributed under the NIST notice in its `NOTICE.md`, not the MIT license.
+
+**API**: (`x509`) parses and verifies ML-DSA-44 certificates (RFC 9881) when `FIO_MLDSA` is part of the build (`FIO_CRYPTO`, `FIO_TLS13` and `FIO_IO` include it). Adds `FIO_X509_KEY_MLDSA44`, `FIO_X509_SIGNATURE_MLDSA44`, `FIO_X509_OID_ML_DSA_44` and the `pubkey.mldsa44.key` view. Without `FIO_MLDSA`, ML-DSA keys and signatures parse as `UNKNOWN`, as before.
+- Parameters must be absent. An SPKI with any parameters (including NULL) fails to parse. Signature AlgorithmIdentifiers with parameters are `UNKNOWN`, so they never verify.
+- Lengths are exact: a 1312 byte public key and a 2420 byte signature.
+- Chain validation enforces the RFC 9881 Key Usage rules for ML-DSA keys in the chain. If the Key Usage extension is present, it needs a signing bit and no encipherment or agreement bits; otherwise the chain fails with `FIO_X509_ERR_KEY_USAGE`.
+- Signing ML-DSA certificates (`fio_x509_keypair_s`) is not supported.
+
+**API**: (`pem`) loads ML-DSA-44 PKCS#8 private keys (RFC 9881) when `FIO_MLDSA` is part of the build. Adds `FIO_PEM_KEY_MLDSA44` and the `mldsa44` member of `fio_pem_private_key_s` (`sk`, `pk`, `seed`, `has_seed`), which doesn't change the structure's size. Without `FIO_MLDSA`, such keys are rejected as an unknown algorithm, as before.
+- All three formats load: seed, expandedKey and both. Parameters must be absent, the lengths and DER encoding are exact, and nothing may follow the key.
+- The public key is always derived and checked. An expandedKey must pass the s1 / s2 range and t0 / tr checks of `fio_mldsa44_public_key`. A `both` key's expandedKey must equal the one derived from its seed, and an embedded v2 publicKey must equal the derived key.
+- The native TLS 1.3 backend loads these keys and signs with them (see `tls13`).
+
+**Fix**: (`tls13`) a CertificateVerify must end with its signature (RFC 8446 4.4.3). Trailing bytes were accepted by `fio_tls13_parse_certificate_verify` (and so by the client) and by the server's client CertificateVerify check; they now fail with `decode_error`. This applies to every signature scheme.
+
+**Fix**: (`pem`) `fio_pem_parse_private_key` now zeroes a non-NULL `key` before it checks the PEM input, so a `NULL` or empty input no longer leaves an earlier key's material in place.
+
+**API**: (`tls13`) native TLS 1.3 supports ML-DSA-44 credentials when `FIO_MLDSA` is part of the build (`FIO_TLS13` and `FIO_IO` include it). Adds `FIO_TLS13_SIGNATURE_MLDSA44` (`0x0904`, defined in every build).
+- Implements `mldsa44` from draft-ietf-tls-mldsa-06 (IANA-registered, Recommended: N; not yet an RFC): CertificateVerify is a pure ML-DSA-44 signature with an empty context, exactly 2420 bytes, and requires an ML-DSA-44 leaf key. ML-DSA-65 / ML-DSA-87 are not implemented.
+- Both roles offer `mldsa44` (ClientHello and CertificateRequest), sign with ML-DSA-44 keys (server and client certificates, SNI included) and verify the peer's signature. With no `signature_algorithms_cert` sent, the offer also covers ML-DSA-signed certificates.
+- The PEM loader (405) loads ML-DSA-44 keys (seed, expandedKey or both) and checks them against the leaf certificate; such contexts now build. `fio_tls13_server_set_private_key` and `fio_tls13_client_set_cert` take the 2560 byte expanded secret key.
+- `fio_tls13_flight_size` grows by about 1.9 KiB with `FIO_MLDSA`, to fit the larger signature.
+- With all four ML-DSA scratch slots (per translation unit) busy, a handshake fails closed rather than waiting: signing sends `internal_error` and no CertificateVerify, verification sends `decrypt_error` and marks nothing verified.
+- Without `FIO_MLDSA`, `FIO_TLS13_SIGNATURE_MLDSA44` is never offered, selected, signed or verified.
+- Native handshakes completed with OpenSSL in the tested configurations (OpenSSL 3.5.7 and 3.6.1, default provider; both directions, mutual authentication). This needs an OpenSSL provider with ML-DSA support.
+
+**Fix**: (`io`) CTRL+C no longer force-exits workers or logs "abnormal worker exit detected". Each worker got the terminal's SIGINT and then the root process's SIGTERM, and it treated the second signal as an emergency stop. Stop signals within 100ms of the first now count as one request; later ones still force an exit.
+
 ### 0.8.5 - 2026-11-07
 
 **Security**: (`url`, `http`) `fio_http_connect` no longer sends TLS hints (`tls`, `ssl`, `key`, `cert`, `pass`, `password`, `trust`) at the head / tail of the URL query to the server; before, key / certificate paths and key passwords leaked into the request target. Hints in the middle of the query are still read but sent as-is, so they don't collide with application keys. The new `fio_url_tls_info_s.query` holds the query without the head / tail hints (`u.query = fio_url_is_tls(u).query`).

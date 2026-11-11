@@ -387,6 +387,8 @@ typedef enum {
   FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 = 0x0804,
   FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA384 = 0x0805,
   FIO_TLS13_SIGNATURE_ED25519 = 0x0807,
+  /** ML-DSA-44 (draft-ietf-tls-mldsa-06); used only with FIO_MLDSA. */
+  FIO_TLS13_SIGNATURE_MLDSA44 = 0x0904,
 } fio_tls13_signature_algo_e;
 
 /** TLS 1.3 Protocol Version Constants */
@@ -671,6 +673,9 @@ SFUNC int fio_tls13_parse_certificate(fio_tls13_certificate_s *out,
 
 /**
  * Parse CertificateVerify message.
+ *
+ * The signature must end the message exactly (RFC 8446 4.4.3): missing or
+ * trailing bytes fail.
  *
  * Returns: 0 on success, -1 on error.
  */
@@ -2052,7 +2057,10 @@ FIO_SFUNC size_t fio___tls13_write_ext_supported_groups(uint8_t *out,
 
 /* Signature schemes we verify (client and server side, RFC 8446 4.2.3):
  * every CertificateVerify scheme we accept, plus rsa_pkcs1_* which are
- * accepted only for certificate signatures (rejected in CertificateVerify). */
+ * accepted only for certificate signatures (rejected in CertificateVerify).
+ * We send no `signature_algorithms_cert`, so this list also names the
+ * certificate signatures we accept; mldsa44 covers both uses
+ * (draft-ietf-tls-mldsa-06 Section 3). */
 static const uint16_t fio___tls13_sig_algos[] = {
     FIO_TLS13_SIGNATURE_ED25519,
     FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
@@ -2060,9 +2068,16 @@ static const uint16_t fio___tls13_sig_algos[] = {
     FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256,
     FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA384,
     FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA256,
-    FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA384};
+    FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA384,
+#if defined(H___FIO_MLDSA___H)
+    FIO_TLS13_SIGNATURE_MLDSA44,
+#endif
+};
 #define FIO___TLS13_SIG_ALGOS_COUNT                                            \
   (sizeof(fio___tls13_sig_algos) / sizeof(fio___tls13_sig_algos[0]))
+/* ClientHello scratch buffers reserve 32 bytes for this extension. */
+FIO_ASSERT_STATIC(6 + 2 * FIO___TLS13_SIG_ALGOS_COUNT <= 32,
+                  "TLS 1.3 signature_algorithms extension too long");
 
 /* Internal: 1 if `scheme` is one of `fio___tls13_sig_algos`. Peer lists are
  * filtered with it, so unknown schemes can't crowd ours out of the fixed
@@ -2077,11 +2092,11 @@ FIO_IFUNC int fio___tls13_sig_algo_known(uint16_t scheme) {
 /* Internal: the CertificateVerify scheme for a local key, honouring the
  * peer's `signature_algorithms` (RFC 8446 4.4.2.2 / 4.4.3).
  *
- * `key_algo` is the scheme configured for the key and names its type. An EC
- * or Ed25519 key has exactly one TLS 1.3 scheme (P-256: 0x0403, P-384:
- * 0x0503, Ed25519: 0x0807); an RSA key signs RSA-PSS (rsae) with SHA-256 or
- * SHA-384, the configured hash preferred. Returns the scheme, or 0 if the
- * peer accepts none of them. */
+ * `key_algo` is the scheme configured for the key and names its type. An EC,
+ * Ed25519 or ML-DSA-44 key has exactly one TLS 1.3 scheme (P-256: 0x0403,
+ * P-384: 0x0503, Ed25519: 0x0807, ML-DSA-44: 0x0904); an RSA key signs RSA-PSS
+ * (rsae) with SHA-256 or SHA-384, the configured hash preferred. Returns the
+ * scheme, or 0 if the peer accepts none of them. */
 FIO_SFUNC uint16_t fio___tls13_sig_select(uint16_t key_algo,
                                           const uint16_t *peer,
                                           size_t peer_count) {
@@ -2823,8 +2838,8 @@ SFUNC int fio_tls13_parse_certificate_verify(
   uint16_t sig_len = fio___tls13_read_u16(p);
   p += 2;
 
-  /* Signature data */
-  if (p + sig_len > end)
+  /* Signature data: exactly the rest of the message */
+  if ((size_t)(end - p) != sig_len)
     return -1;
   out->signature.buf = (unsigned char *)p;
   out->signature.len = sig_len;
@@ -3548,10 +3563,10 @@ FIO_IFUNC const char *fio_tls13_client_alpn_get(fio_tls13_client_s *client) {
  * When the server requests client authentication (CertificateRequest),
  * the client will send this certificate and sign with the private key. The
  * signature scheme is chosen from the server's `signature_algorithms` like
- * the server's own (EC and Ed25519 keys have one scheme each, RSA keys sign
- * RSA-PSS (rsae) with SHA-256 or SHA-384, `algo`'s hash preferred). If the
- * server accepts none, the client sends an empty Certificate instead (RFC
- * 8446 4.4.2.3).
+ * the server's own (EC, Ed25519 and ML-DSA-44 keys have one scheme each,
+ * RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384, `algo`'s hash
+ * preferred). If the server accepts none, the client sends an empty
+ * Certificate instead (RFC 8446 4.4.2.3).
  *
  * Sends only `cert`; use `fio_tls13_client_set_cert_chain` to also send
  * intermediate certificates. The data is referenced, not copied, and must
@@ -3562,12 +3577,14 @@ FIO_IFUNC const char *fio_tls13_client_alpn_get(fio_tls13_client_s *client) {
  * @param private_key Private key in the `fio_tls13_server_set_private_key`
  *                    format (Ed25519: 32 byte seed, P-256: 32 byte scalar,
  *                    P-384: 48 byte scalar, RSA: length-prefixed
- *                    `[n_len:4][n][d_len:4][d]...`)
+ *                    `[n_len:4][n][d_len:4][d]...`, ML-DSA-44: 2560 byte
+ *                    expanded secret key)
  * @param algo        Signature scheme naming the key type
  *                    (FIO_TLS13_SIGNATURE_ED25519,
  *                    FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
  *                    FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384,
- *                    FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384)
+ *                    FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384,
+ *                    FIO_TLS13_SIGNATURE_MLDSA44 with FIO_MLDSA)
  */
 FIO_IFUNC void fio_tls13_client_set_cert(fio_tls13_client_s *client,
                                          fio_ubuf_info_s cert,
@@ -3775,10 +3792,27 @@ FIO_SFUNC int fio___tls13_write_certificate(uint8_t *out,
 
 /* Largest ServerHello (X25519MLKEM768 key share) */
 #define FIO___TLS13_SERVER_HELLO_MAX 1536
+/* Largest CertificateVerify signature: RSA-4096 or ML-DSA-44 (2420 bytes). */
+#if defined(H___FIO_MLDSA___H)
+#define FIO___TLS13_SIG_MAX                                                    \
+  (FIO_MLDSA44_SIGBYTES > FIO_RSA_MAX_BYTES ? FIO_MLDSA44_SIGBYTES             \
+                                            : FIO_RSA_MAX_BYTES)
+#else
+#define FIO___TLS13_SIG_MAX FIO_RSA_MAX_BYTES
+#endif
 /* Handshake bytes of a flight besides the Certificate message: its
  * EncryptedExtensions (ALPN), CertificateRequest, CertificateVerify (largest
- * signature: RSA-4096) and Finished. */
-#define FIO___TLS13_FLIGHT_EXTRA (1024 + FIO_RSA_MAX_BYTES)
+ * signature: FIO___TLS13_SIG_MAX) and Finished. */
+#define FIO___TLS13_FLIGHT_EXTRA (1024 + FIO___TLS13_SIG_MAX)
+/* EncryptedExtensions (<= 300 bytes: ALPN <= 262), CertificateRequest
+ * (32 byte context, every scheme we accept), the CertificateVerify header
+ * and Finished fit beside the largest signature. Additive (small constants):
+ * a subtraction would wrap when FLIGHT_EXTRA < SIG_MAX. */
+FIO_ASSERT_STATIC(300 + (4 + 1 + 32 + 2 + 6 + 2 * FIO___TLS13_SIG_ALGOS_COUNT) +
+                          (4 + 2 + 2) + (4 + FIO_TLS13_MAX_HASH_LEN) +
+                          FIO___TLS13_SIG_MAX <=
+                      FIO___TLS13_FLIGHT_EXTRA,
+                  "TLS 1.3 flight slack too small");
 /* Flights up to this size are built on the stack (no allocation). */
 #define FIO___TLS13_FLIGHT_STACK 8192
 
@@ -3894,7 +3928,9 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
   content[64 + 33] = 0x00;
   FIO_MEMCPY(content + 64 + 33 + 1, transcript_hash, hash_len);
 
-  uint8_t signature[FIO_RSA_MAX_BYTES]; /* largest: RSA-4096 */
+  uint8_t signature[FIO_RSA_MAX_BYTES]; /* largest on the stack: RSA-4096 */
+  uint8_t *sig = signature;
+  size_t sig_cap = sizeof(signature);
   size_t sig_len = 0;
   int r = -1;
 
@@ -3961,21 +3997,34 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
     break;
   }
 #endif /* H___FIO_RSA___H */
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44: {
+    /* Pure ML-DSA-44 (FIPS 204 Algorithm 2) over the content with an empty
+     * context (draft-ietf-tls-mldsa-06 Section 3). The 2420 byte signature
+     * is written in place, after the header, rather than on the stack. */
+    if (key.len != FIO_MLDSA44_SECRETKEYBYTES ||
+        out_capacity < 8 + FIO_MLDSA44_SIGBYTES)
+      break;
+    sig = out + 8;
+    sig_cap = FIO_MLDSA44_SIGBYTES;
+    r = fio_mldsa44_sign(
+        sig,
+        key.buf,
+        (fio_mldsa_msg_s){.msg = FIO_UBUF_INFO2(content, content_len)});
+    sig_len = FIO_MLDSA44_SIGBYTES;
+    break;
+  }
+#endif /* H___FIO_MLDSA___H */
   default: break;
   }
-  if (r || !sig_len || sig_len > sizeof(signature)) {
+  /* scheme(2) + sig_len(2) + sig */
+  size_t body_len = 2 + 2 + sig_len;
+  if (r || !sig_len || sig_len > sig_cap || out_capacity < 4 + body_len) {
     FIO_LOG_DEBUG2("TLS 1.3 %s: CertificateVerify signing failed "
                    "(scheme 0x%04x, key length %zu)",
                    role,
                    scheme,
                    key.len);
-    fio_secure_zero(signature, sizeof(signature));
-    return -1;
-  }
-
-  /* scheme(2) + sig_len(2) + sig */
-  size_t body_len = 2 + 2 + sig_len;
-  if (out_capacity < 4 + body_len) {
     fio_secure_zero(signature, sizeof(signature));
     return -1;
   }
@@ -3988,7 +4037,8 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
   p += 2;
   fio___tls13_write_u16(p, (uint16_t)sig_len);
   p += 2;
-  FIO_MEMCPY(p, signature, sig_len);
+  if (sig != p)
+    FIO_MEMCPY(p, sig, sig_len);
   fio_secure_zero(signature, sizeof(signature));
 
   FIO_LOG_DEBUG2("TLS 1.3 %s: CertificateVerify scheme=0x%04x sig_len=%zu",
@@ -4988,6 +5038,30 @@ FIO_SFUNC int fio___tls13_process_certificate(fio_tls13_client_s *client,
   return 0;
 }
 
+#if defined(H___FIO_X509___H) && defined(H___FIO_MLDSA___H)
+/* Internal: verifies an mldsa44 CertificateVerify signature over `content`
+ * (both peers): the leaf key must be ML-DSA-44 and the signature exactly
+ * 2420 bytes; pure ML-DSA-44 (FIPS 204 Algorithm 3), empty context
+ * (draft-ietf-tls-mldsa-06 Section 3). Returns 0 when valid, else -1. */
+FIO_SFUNC int fio___tls13_mldsa44_cv_verify(const fio_x509_cert_s *leaf,
+                                            const uint8_t *sig,
+                                            size_t sig_len,
+                                            const uint8_t *content,
+                                            size_t content_len) {
+  if (leaf->key_algo != FIO_X509_KEY_MLDSA44 ||
+      leaf->pubkey.mldsa44.key.len != FIO_MLDSA44_PUBLICKEYBYTES ||
+      !leaf->pubkey.mldsa44.key.buf || sig_len != FIO_MLDSA44_SIGBYTES) {
+    FIO_LOG_DEBUG2("TLS 1.3: ML-DSA-44 signature/key mismatch");
+    return -1;
+  }
+  return fio_mldsa44_verify(
+      FIO_UBUF_INFO2((uint8_t *)sig, sig_len),
+      leaf->pubkey.mldsa44.key.buf,
+      (fio_mldsa_msg_s){.msg =
+                            FIO_UBUF_INFO2((uint8_t *)content, content_len)});
+}
+#endif /* H___FIO_X509___H && H___FIO_MLDSA___H */
+
 #if defined(H___FIO_X509___H) && defined(H___FIO_RSA___H)
 /* Internal: Verify CertificateVerify signature per RFC 8446 Section 4.4.3
  * NOTE: Requires FIO_X509 and FIO_RSA modules to be included. */
@@ -5048,7 +5122,10 @@ FIO_SFUNC int fio___tls13_verify_cv_signature(fio_tls13_client_s *client,
     break;
   }
   case FIO_TLS13_SIGNATURE_ED25519:
-    /* Ed25519 does not pre-hash the message */
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+#endif
+    /* Ed25519 and ML-DSA do not pre-hash the message */
     expected_hash_len = 0;
     rsa_hash_alg = FIO_RSA_HASH_SHA256; /* unused */
     break;
@@ -5156,6 +5233,18 @@ FIO_SFUNC int fio___tls13_verify_cv_signature(fio_tls13_client_s *client,
     return -1;
 #endif
   }
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+    if (fio___tls13_mldsa44_cv_verify(cert,
+                                      signature,
+                                      sig_len,
+                                      signed_content,
+                                      signed_content_len)) {
+      FIO_LOG_DEBUG2("TLS 1.3: ML-DSA-44 signature verification failed");
+      return -1;
+    }
+    break;
+#endif
   default: return -1;
   }
 
@@ -6403,19 +6492,22 @@ SFUNC void fio_tls13_server_set_cert_chain(fio_tls13_server_s *server,
  * Set private key for server authentication.
  *
  * `algo` names the key type; the CertificateVerify scheme is chosen per
- * handshake from the client's `signature_algorithms`: EC and Ed25519 keys
- * have one scheme each, RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384
- * (`algo`'s hash preferred). A client accepting none fails the handshake.
+ * handshake from the client's `signature_algorithms`: EC, Ed25519 and
+ * ML-DSA-44 keys have one scheme each, RSA keys sign RSA-PSS (rsae) with
+ * SHA-256 or SHA-384 (`algo`'s hash preferred). A client accepting none fails
+ * the handshake.
  *
  * @param server Server context
  * @param key    Private key data (Ed25519: 32 byte seed, P-256: 32 byte
  *               scalar, P-384: 48 byte scalar, RSA: length-prefixed
  *               `[n_len:4][n][d_len:4][d]`, optionally followed by
- *               `e, p, q, dP, dQ, qInv` in the same form)
+ *               `e, p, q, dP, dQ, qInv` in the same form, ML-DSA-44: 2560
+ *               byte expanded secret key)
  * @param algo   Signature scheme (FIO_TLS13_SIGNATURE_ED25519,
  *               FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
  *               FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384,
- *               FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384)
+ *               FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384,
+ *               FIO_TLS13_SIGNATURE_MLDSA44 with FIO_MLDSA)
  */
 SFUNC void fio_tls13_server_set_private_key(fio_tls13_server_s *server,
                                             fio_ubuf_info_s key,
@@ -8022,7 +8114,8 @@ FIO_SFUNC int fio___tls13_server_verify_client_certificate_verify(
   uint16_t sig_scheme = ((uint16_t)body[0] << 8) | body[1];
   uint16_t sig_len = ((uint16_t)body[2] << 8) | body[3];
 
-  if (4 + (size_t)sig_len > body_len) {
+  /* the signature must end the message exactly */
+  if (4 + (size_t)sig_len != body_len) {
     fio___tls13_server_set_error(server,
                                  FIO_TLS13_ALERT_LEVEL_FATAL,
                                  FIO_TLS13_ALERT_DECODE_ERROR);
@@ -8180,6 +8273,16 @@ FIO_SFUNC int fio___tls13_server_verify_client_certificate_verify(
       verified = 1;
     break;
   }
+
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+    verified = !fio___tls13_mldsa44_cv_verify(&leaf,
+                                              signature,
+                                              sig_len,
+                                              signed_content,
+                                              signed_content_len);
+    break;
+#endif
 
   default:
     FIO_LOG_DEBUG2("TLS 1.3 Server: unsupported signature scheme: 0x%04x",

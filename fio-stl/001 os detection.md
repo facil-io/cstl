@@ -72,7 +72,3 @@ typedef SSIZE_T ssize_t;
 #define SSIZE_MIN ((ssize_t)(~((~(size_t)0) >> 1)))
 #endif
 ```
-
-## `printf`-style format checking
-
-The `FIO___PRINTF_STYLE(string_index, check_index)` macro is defined differently on each toolchain so the compiler can check `printf`-style arguments. MinGW/Cygwin use the MinGW format attribute, pure MSVC leaves it empty, and POSIX/GCC/Clang use the standard `printf` format attribute. It is documented in [`./001 compiler attributes.md`](./001%20compiler%20attributes.md).

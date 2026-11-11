@@ -81,8 +81,9 @@ typedef struct {
   uint8_t public_key[65];
   size_t private_key_len;
   uint16_t signature_algo;
-  /* Extended private key buffer for RSA (the length-prefixed n, d, e, p, q,
-   * dP, dQ, qInv format of the TLS layer). */
+  /* Owned extended private key buffer: RSA (the length-prefixed n, d, e, p,
+   * q, dP, dQ, qInv format of the TLS layer) or ML-DSA-44 (the 2560 byte
+   * expanded secret key). Wiped before it's freed. */
   fio_ubuf_info_s private_key_ext;
   /* Output space reserved before each handshake step: enough for the
    * largest flight of any certificate chain below (fio_tls13_flight_size). */
@@ -115,9 +116,9 @@ typedef struct {
 
 FIO_LEAK_COUNTER_DEF(fio___tls13_context_s)
 /* every owned DER/PEM-decoded/key heap buffer (cert chain entries, trust
- * store entries, RSA key blobs, transient cert scratch) shares one counter:
- * a wrong `trust_der_owned` flag or an ownership-transfer bug shows up as a
- * double-free assert / leak report on this counter.
+ * store entries, RSA / ML-DSA key blobs, transient cert scratch) shares one
+ * counter: a wrong `trust_der_owned` flag or an ownership-transfer bug shows
+ * up as a double-free assert / leak report on this counter.
  * Note: the trust `bufs`/`lens` arrays themselves use a realloc-grow pattern
  * and are intentionally NOT counted (realloc is neither alloc nor free);
  * their entries are, which covers the dangerous double-free case. */
@@ -203,8 +204,8 @@ TLS 1.3 Server Credentials (SNI certificate selection)
     (src)->private_key_ext = (fio_ubuf_info_s){0};                             \
   } while (0)
 
-/** The private key view of a credential (a context or a cred): the RSA
- * buffer or the inline EC / Ed25519 key, in the TLS 1.3 key format. */
+/** The private key view of a credential (a context or a cred): the RSA /
+ * ML-DSA buffer or the inline EC / Ed25519 key, in the TLS 1.3 key format. */
 #define FIO___TLS13_CRED_KEY(c)                                                \
   ((c)->private_key_ext.buf                                                    \
        ? (c)->private_key_ext                                                  \
@@ -294,12 +295,12 @@ typedef struct {
 } fio___tls13_sys_trust_s;
 
 static fio___tls13_sys_trust_s fio___tls13_sys_trust;
-static fio_lock_i fio___tls13_sys_trust_lock = FIO_LOCK_INIT;
+static fio_lock_line_s fio___tls13_sys_trust_lock = {FIO_LOCK_INIT};
 
 /** AT_EXIT callback: free the global system trust store.
  * Registered once at startup via FIO_CONSTRUCTOR below. */
 FIO_SFUNC void fio___tls13_sys_trust_free(void *ignr_) {
-  fio_lock(&fio___tls13_sys_trust_lock);
+  fio_lock(&fio___tls13_sys_trust_lock.lock);
   for (size_t i = 0; i < fio___tls13_sys_trust.count; ++i) {
     FIO_LEAK_COUNTER_ON_FREE(fio___tls13_der_buf);
     FIO_MEM_FREE(fio___tls13_sys_trust.bufs[i], fio___tls13_sys_trust.lens[i]);
@@ -311,7 +312,7 @@ FIO_SFUNC void fio___tls13_sys_trust_free(void *ignr_) {
     FIO_MEM_FREE(fio___tls13_sys_trust.lens,
                  fio___tls13_sys_trust.count * sizeof(size_t));
   fio___tls13_sys_trust = (fio___tls13_sys_trust_s){0};
-  fio_unlock(&fio___tls13_sys_trust_lock);
+  fio_unlock(&fio___tls13_sys_trust_lock.lock);
   (void)ignr_;
 }
 
@@ -784,6 +785,17 @@ FIO_SFUNC int fio___tls13_key_matches_leaf(const fio___tls13_context_s *ctx,
     }
 #endif
     break;
+  case FIO_PEM_KEY_MLDSA44:
+#if defined(H___FIO_MLDSA___H)
+    /* `pk` is derived (and checked) by the PEM parser; see its limits */
+    if (leaf.key_algo == FIO_X509_KEY_MLDSA44 &&
+        leaf.pubkey.mldsa44.key.len == FIO_MLDSA44_PUBLICKEYBYTES &&
+        fio_ct_is_eq(k->mldsa44.pk,
+                     leaf.pubkey.mldsa44.key.buf,
+                     FIO_MLDSA44_PUBLICKEYBYTES))
+      r = 0;
+#endif
+    break;
   case FIO_PEM_KEY_RSA:
     if (leaf.key_algo == FIO_X509_KEY_RSA &&
         fio___tls13_be_uint_eq(k->rsa.n,
@@ -935,6 +947,28 @@ FIO_SFUNC int fio___tls13_each_cert(struct fio_io_tls_each_s *e,
       ctx->signature_algo = FIO_TLS13_SIGNATURE_ED25519;
       FIO_LOG_DEBUG2("TLS 1.3: loaded Ed25519 private key from PEM");
       break;
+
+#if defined(H___FIO_MLDSA___H)
+    case FIO_PEM_KEY_MLDSA44: {
+      /* The expanded secret key (FIPS 204 skEncode) in an owned buffer */
+      uint8_t *sk =
+          (uint8_t *)FIO_MEM_REALLOC(NULL, 0, FIO_MLDSA44_SECRETKEYBYTES, 0);
+      if (!sk) {
+        FIO_LOG_ERROR("TLS 1.3: failed to allocate ML-DSA private key buffer");
+        fio_pem_private_key_clear(&pkey);
+        fio___tls13_context_cert_chain_free(ctx);
+        goto pem_failed;
+      }
+      FIO_LEAK_COUNTER_ON_ALLOC(fio___tls13_der_buf);
+      FIO_MEMCPY(sk, pkey.mldsa44.sk, FIO_MLDSA44_SECRETKEYBYTES);
+      ctx->private_key_ext.buf = sk;
+      ctx->private_key_ext.len = FIO_MLDSA44_SECRETKEYBYTES;
+      ctx->private_key_len = 0;
+      ctx->signature_algo = FIO_TLS13_SIGNATURE_MLDSA44;
+      FIO_LOG_DEBUG2("TLS 1.3: loaded ML-DSA-44 private key from PEM");
+      break;
+    }
+#endif
 
     case FIO_PEM_KEY_RSA: {
 #if defined(H___FIO_RSA___H)
@@ -1237,10 +1271,10 @@ FIO_SFUNC int fio___tls13_load_pem_bundle(fio___tls13_context_s *ctx,
  * Thread safety: protected by fio___tls13_sys_trust_lock.
  * Returns the number of CA certs loaded (>= 1) on success, 0 if not found. */
 FIO_SFUNC int fio___tls13_get_system_trust(void) {
-  fio_lock(&fio___tls13_sys_trust_lock);
+  fio_lock(&fio___tls13_sys_trust_lock.lock);
   if (fio___tls13_sys_trust.loaded) {
     int n = (int)fio___tls13_sys_trust.count;
-    fio_unlock(&fio___tls13_sys_trust_lock);
+    fio_unlock(&fio___tls13_sys_trust_lock.lock);
     return n;
   }
 
@@ -1251,7 +1285,7 @@ FIO_SFUNC int fio___tls13_get_system_trust(void) {
   HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT");
   if (!hStore) {
     FIO_LOG_ERROR("TLS 1.3: failed to open Windows ROOT certificate store");
-    fio_unlock(&fio___tls13_sys_trust_lock);
+    fio_unlock(&fio___tls13_sys_trust_lock.lock);
     return 0;
   }
   PCCERT_CONTEXT pCert = NULL;
@@ -1322,7 +1356,7 @@ FIO_SFUNC int fio___tls13_get_system_trust(void) {
     /* Cleanup is registered once at startup via FIO_CONSTRUCTOR — not here. */
   }
 
-  fio_unlock(&fio___tls13_sys_trust_lock);
+  fio_unlock(&fio___tls13_sys_trust_lock.lock);
   return loaded;
 }
 

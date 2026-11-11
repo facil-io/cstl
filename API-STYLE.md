@@ -39,13 +39,7 @@ fio_thread_mutex_lock(...)
 
 ### 1.3 Internal Types
 
-**Pattern:** `fio___xxx_s` (triple underscore).
-
-| Type | File | Line |
-|------|------|------|
-| `fio___bstr_meta_s` | `011 string core.h` | ~481 |
-| `fio___cli_aliases_s` | `005 cli.h` | ~339 |
-| `fio___url_encoded_cb_s` | `004 urlencoded.h` | ~156 |
+**Pattern:** triple underscore prefix (`fio___`) with an `_s` suffix.
 
 **Exception:** None observed in Tranche A. All internal types follow this rule.
 
@@ -73,13 +67,7 @@ fio_thread_mutex_lock(...)
 
 ### 1.6 Internal Functions
 
-**Pattern:** `fio___xxx` (triple underscore).
-
-| Function | File | Line |
-|----------|------|------|
-| `fio___url_encoded_callbacks_validate` | `004 urlencoded.h` | ~161 |
-| `fio___cli_data_set` | `005 cli.h` | ~412 |
-| `fio___mem_block_new` | `010 mem.h` | ~1651 |
+**Pattern:** triple underscore prefix (`fio___`).
 
 **Exception:** Some internal helpers in `010 mem.h` use `FIO_NAME(FIO_MEMORY_NAME, __mem_xxx)` macro naming. These are internal and not directly callable.
 
@@ -114,7 +102,6 @@ FIO_IFUNC size_t fio_helper(size_t x) { return x + 1; }
 
 - `fio_string_capa4len()` in `011 string core.h` (~656) is `FIO_IFUNC` but its body appears in the "declaration" section before the `FIO_EXTERN_COMPLETE` block. This is allowed by the qualifier rules but breaks visual separation.
 - `fio_bstr_info()`, `fio_bstr_buf()`, `fio_bstr_len()` in `011 string core.h` are `FIO_IFUNC` with bodies intermixed with declarations. Acceptable for accessors.
-- `fio___cli_print_help()` in `005 cli.h` (~959) is `FIO_SFUNC` but called before its definition (forward declaration at ~410). This is fine because `FIO_SFUNC` is `static`.
 
 ---
 
@@ -367,9 +354,9 @@ Some internal helpers have minimal or no comments. Acceptable for `FIO_SFUNC` st
 |---------|----------|----------------|
 | `snake_case` | ~99% | Macro-template prefixes (UPPER_SNAKE_CASE) |
 | Public types `fio_xxx_s` | ~100% | `fio_socket_i` (scalar typedef) |
-| Internal types `fio___xxx_s` | ~100% | None |
+| Internal types (`fio___` prefix, `_s`) | ~100% | None |
 | Public funcs `fio_xxx` | ~95% | `fio_aton` (missing module prefix) |
-| Internal funcs `fio___xxx` | ~100% | Macro-namespaced allocator internals |
+| Internal funcs (`fio___` prefix) | ~100% | Macro-namespaced allocator internals |
 | Error: `-1` fail, `0` success | ~60% | Struct returns, pointer returns, boolean returns, size returns |
 | `SFUNC` bodies in extern block | ~100% | `FIO_IFUNC` bodies anywhere |
 | Callback-driven parsers | 4/4 modules | None |
@@ -500,19 +487,6 @@ size_t fio_brotli_decompress(void *out, size_t out_len,
 
 **Exception:** `0` is ambiguous between "corrupt input" and "error". Document this explicitly. Consider using `SIZE_MAX` for error if the distinction matters to callers.
 
-### 10.8 Queue Pop Convention
-
-**Pattern:** `fio_queue_pop()` returns `fio_queue_task_s` by value. Error is signaled by a NULL function pointer inside the struct.
-
-```c
-fio_queue_task_s task = fio_queue_pop(q);
-if (!task.fn) {
-  /* queue empty or error */
-}
-```
-
-**Exception:** The header comment says "Returns a NULL task on error", but structs cannot be NULL. The convention is implicit and should be documented explicitly.
-
 ---
 
 ## 11. Updated Summary Table: Patterns vs. Exceptions
@@ -521,9 +495,9 @@ if (!task.fn) {
 |---------|----------|----------------|
 | `snake_case` | ~99% | Macro-template prefixes (UPPER_SNAKE_CASE) |
 | Public types `fio_xxx_s` | ~100% | `fio_socket_i` (scalar typedef) |
-| Internal types `fio___xxx_s` | ~100% | None |
+| Internal types (`fio___` prefix, `_s`) | ~100% | None |
 | Public funcs `fio_xxx` | ~95% | `fio_aton` (missing module prefix) |
-| Internal funcs `fio___xxx` | ~100% | Macro-namespaced allocator internals |
+| Internal funcs (`fio___` prefix) | ~100% | Macro-namespaced allocator internals |
 | Error: `-1` fail, `0` success | ~55% | Void returns (crypto, TLS), struct returns, pointer returns |
 | `SFUNC` bodies in extern block | ~100% | `FIO_IFUNC` bodies anywhere |
 | Callback-driven parsers | 5/5 modules | None |

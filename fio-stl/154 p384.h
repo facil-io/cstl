@@ -111,9 +111,13 @@ SFUNC int fio_p384_public_key(uint8_t public_key[97],
 /**
  * Generates a random P-384 keypair.
  *
+ * Draws random scalars (secure source, falling back to `fio_rand_bytes`)
+ * until one is in [1, n-1], at most 100 draws.
+ *
  * @param secret_key Output: 48-byte secret key (scalar, big-endian)
  * @param public_key Output: 97-byte uncompressed public key (0x04 || x || y)
- * @return 0 on success, -1 on failure
+ * @return 0 on success, -1 on NULL arguments or after 100 out-of-range draws
+ *         (a broken random source); `secret_key` is then zeroed.
  */
 SFUNC int fio_p384_keypair(uint8_t secret_key[48], uint8_t public_key[97]);
 
@@ -202,6 +206,22 @@ typedef struct {
 Field Element Operations (mod p)
 ***************************************************************************** */
 
+/**
+ * Value barrier: returns `x`, hiding its value (e.g. a 0 / all-ones mask)
+ * from the optimizer so masked selects on secrets are not turned into
+ * branches. Empty asm register constraint on GCC/clang; volatile round trip
+ * elsewhere.
+ */
+FIO_IFUNC uint64_t fio___p384_ct_opaque(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+  __asm__("" : "+r"(x));
+#else
+  volatile uint64_t v = x;
+  x = v;
+#endif
+  return x;
+}
+
 /** Copy field element: dest = src */
 FIO_IFUNC void fio___p384_fe_copy(fio___p384_fe_s dest,
                                   const fio___p384_fe_s src) {
@@ -241,7 +261,7 @@ FIO_IFUNC int fio___p384_fe_is_zero(const fio___p384_fe_s a) {
 /** Secret-safe check: returns all-ones if field element is zero, else 0. */
 FIO_IFUNC uint64_t fio___p384_fe_ct_is_zero_mask(const fio___p384_fe_s a) {
   uint64_t diff = a[0] | a[1] | a[2] | a[3] | a[4] | a[5];
-  return (uint64_t)0 - (uint64_t)fio_ct_false(diff);
+  return fio___p384_ct_opaque((uint64_t)0 - (uint64_t)fio_ct_false(diff));
 }
 
 /** Public-value compare: returns 0 if equal. */
@@ -318,7 +338,7 @@ FIO_IFUNC void fio___p384_fe_add(fio___p384_fe_s r,
 
   /* If carry from addition or no borrow from subtraction, use subtracted value
    */
-  uint64_t mask = (uint64_t)0 - (c | (borrow ^ 1));
+  uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - (c | (borrow ^ 1)));
   r[0] = (s[0] & mask) | (t[0] & ~mask);
   r[1] = (s[1] & mask) | (t[1] & ~mask);
   r[2] = (s[2] & mask) | (t[2] & ~mask);
@@ -344,7 +364,7 @@ FIO_IFUNC void fio___p384_fe_sub(fio___p384_fe_s r,
 
   /* If borrow, add p back */
   uint64_t c = 0;
-  uint64_t mask = (uint64_t)0 - borrow;
+  uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - borrow);
   uint64_t s[6];
   s[0] = fio_math_addc64(t[0], FIO___P384_P[0] & mask, 0, &c);
   s[1] = fio_math_addc64(t[1], FIO___P384_P[1] & mask, c, &c);
@@ -368,189 +388,97 @@ FIO_IFUNC void fio___p384_fe_neg(fio___p384_fe_s r, const fio___p384_fe_s a) {
 }
 
 /**
- * P-384 reduction using the NIST fast reduction formula.
+ * P-384 reduction of a 768-bit value T = L + H * 2^384 (L, H < 2^384), using
+ * 64-bit limbs and 2^384 = c (mod p), c = 2^128 + 2^96 - 2^32 + 1, i.e. the
+ * limbs {0xFFFFFFFF00000001, 0x00000000FFFFFFFF, 1}.
  *
- * p = 2^384 - 2^128 - 2^96 + 2^32 - 1
- *
- * For a 768-bit number T, we use the NIST formula with 32-bit words.
- * T = (c23,...,c0) where each ci is 32 bits.
- *
- * The result is: T mod p = s1 + 2*s2 + s3 + s4 + s5 + s6 + s7 - s8 - s9 - s10
- * where each si is a 384-bit value constructed from the 32-bit words.
- *
- * Reference: NIST FIPS 186-4, Section D.2.4
+ * Fixed work, no data-dependent branches (field values may be secret):
+ * 1. U = L + H * c                  (U < 2^384 + 2^513, 9 limbs)
+ * 2. V = U_lo + U_hi * c            (U_hi < 2^130, so V < 2^384 + 2^259)
+ * 3. W = V_lo + carry * c           (carry is 0 or 1; if 1, V_lo < 2^259)
+ * 4. W < 2^384 < 2p: one masked subtraction of p.
+ * Valid for any 768-bit input.
  */
 FIO_SFUNC void fio___p384_fe_reduce(fio___p384_fe_s r, const uint64_t t[12]) {
-  /* Extract 32-bit words from 768-bit input (little-endian) */
-  uint32_t c[24];
-  for (int i = 0; i < 12; ++i) {
-    c[2 * i] = (uint32_t)t[i];
-    c[2 * i + 1] = (uint32_t)(t[i] >> 32);
+  const uint64_t c0 = 0xFFFFFFFF00000001ULL, c1 = 0x00000000FFFFFFFFULL;
+  uint64_t u[9], v[6], lo, hi, ca, cb, k;
+
+  /* 1. u = L + H * c0 + (H * c1) << 64 + H << 128 */
+  k = 0;
+  for (int i = 0; i < 6; ++i) {
+    lo = fio_math_mulc64(t[6 + i], c0, &hi);
+    u[i] = fio_math_addc64(t[i], lo, 0, &ca);
+    u[i] = fio_math_addc64(u[i], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  u[6] = k;
+  k = 0;
+  for (int i = 0; i < 6; ++i) {
+    lo = fio_math_mulc64(t[6 + i], c1, &hi);
+    u[i + 1] = fio_math_addc64(u[i + 1], lo, 0, &ca);
+    u[i + 1] = fio_math_addc64(u[i + 1], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  u[7] = k;
+  ca = 0;
+  for (int i = 0; i < 6; ++i)
+    u[i + 2] = fio_math_addc64(u[i + 2], t[6 + i], ca, &ca);
+  u[8] = ca;
+
+  /* 2. v = U_lo + U_hi * c, U_hi = {u[6], u[7], u[8]}; carry -> k */
+  k = 0;
+  for (int i = 0; i < 3; ++i) {
+    lo = fio_math_mulc64(u[6 + i], c0, &hi);
+    v[i] = fio_math_addc64(u[i], lo, 0, &ca);
+    v[i] = fio_math_addc64(v[i], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  v[3] = fio_math_addc64(u[3], k, 0, &ca);
+  v[4] = fio_math_addc64(u[4], 0, ca, &ca);
+  v[5] = fio_math_addc64(u[5], 0, ca, &ca);
+  uint64_t top = ca;
+  k = 0;
+  for (int i = 0; i < 3; ++i) {
+    lo = fio_math_mulc64(u[6 + i], c1, &hi);
+    v[i + 1] = fio_math_addc64(v[i + 1], lo, 0, &ca);
+    v[i + 1] = fio_math_addc64(v[i + 1], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  v[4] = fio_math_addc64(v[4], k, 0, &ca);
+  v[5] = fio_math_addc64(v[5], 0, ca, &ca);
+  top += ca;
+  v[2] = fio_math_addc64(v[2], u[6], 0, &ca);
+  v[3] = fio_math_addc64(v[3], u[7], ca, &ca);
+  v[4] = fio_math_addc64(v[4], u[8], ca, &ca);
+  v[5] = fio_math_addc64(v[5], 0, ca, &ca);
+  top += ca; /* 0 or 1 */
+
+  /* 3. fold the carry: v += c & mask (no overflow, see above) */
+  {
+    const uint64_t m = fio___p384_ct_opaque((uint64_t)0 - top);
+    v[0] = fio_math_addc64(v[0], c0 & m, 0, &ca);
+    v[1] = fio_math_addc64(v[1], c1 & m, ca, &ca);
+    v[2] = fio_math_addc64(v[2], 1 & m, ca, &ca);
+    v[3] = fio_math_addc64(v[3], 0, ca, &ca);
+    v[4] = fio_math_addc64(v[4], 0, ca, &ca);
+    v[5] = fio_math_addc64(v[5], 0, ca, &ca);
   }
 
-  /* Use 64-bit accumulators for each 32-bit position to handle carries.
-   * acc[0] is LSB (c0 position), acc[11] is MSB (c11 position).
-   * NIST notation: (c11, c10, ..., c1, c0) means
-   * c11 is at position 11 (MSB), c0 is at position 0 (LSB). */
-  int64_t acc[12] = {0};
-
-  /* s1 = (c11, c10, c9, c8, c7, c6, c5, c4, c3, c2, c1, c0) - the low 384 bits
-   */
-  acc[0] += c[0];
-  acc[1] += c[1];
-  acc[2] += c[2];
-  acc[3] += c[3];
-  acc[4] += c[4];
-  acc[5] += c[5];
-  acc[6] += c[6];
-  acc[7] += c[7];
-  acc[8] += c[8];
-  acc[9] += c[9];
-  acc[10] += c[10];
-  acc[11] += c[11];
-
-  /* s2 = (0, 0, 0, 0, 0, c23, c22, c21, 0, 0, 0, 0) - add twice */
-  acc[4] += 2 * (int64_t)c[21];
-  acc[5] += 2 * (int64_t)c[22];
-  acc[6] += 2 * (int64_t)c[23];
-
-  /* s3 = (c23, c22, c21, c20, c19, c18, c17, c16, c15, c14, c13, c12) */
-  acc[0] += c[12];
-  acc[1] += c[13];
-  acc[2] += c[14];
-  acc[3] += c[15];
-  acc[4] += c[16];
-  acc[5] += c[17];
-  acc[6] += c[18];
-  acc[7] += c[19];
-  acc[8] += c[20];
-  acc[9] += c[21];
-  acc[10] += c[22];
-  acc[11] += c[23];
-
-  /* s4 = (c20, c19, c18, c17, c16, c15, c14, c13, c12, c23, c22, c21) */
-  acc[0] += c[21];
-  acc[1] += c[22];
-  acc[2] += c[23];
-  acc[3] += c[12];
-  acc[4] += c[13];
-  acc[5] += c[14];
-  acc[6] += c[15];
-  acc[7] += c[16];
-  acc[8] += c[17];
-  acc[9] += c[18];
-  acc[10] += c[19];
-  acc[11] += c[20];
-
-  /* s5 = (c19, c18, c17, c16, c15, c14, c13, c12, c20, 0, c23, 0) */
-  acc[1] += c[23];
-  acc[3] += c[20];
-  acc[4] += c[12];
-  acc[5] += c[13];
-  acc[6] += c[14];
-  acc[7] += c[15];
-  acc[8] += c[16];
-  acc[9] += c[17];
-  acc[10] += c[18];
-  acc[11] += c[19];
-
-  /* s6 = (0, 0, 0, 0, c23, c22, c21, c20, 0, 0, 0, 0) */
-  acc[4] += c[20];
-  acc[5] += c[21];
-  acc[6] += c[22];
-  acc[7] += c[23];
-
-  /* s7 = (0, 0, 0, 0, 0, 0, c23, c22, c21, 0, 0, c20) */
-  acc[0] += c[20];
-  acc[3] += c[21];
-  acc[4] += c[22];
-  acc[5] += c[23];
-
-  /* s8 = (c22, c21, c20, c19, c18, c17, c16, c15, c14, c13, c12, c23) -
-   * subtract */
-  acc[0] -= c[23];
-  acc[1] -= c[12];
-  acc[2] -= c[13];
-  acc[3] -= c[14];
-  acc[4] -= c[15];
-  acc[5] -= c[16];
-  acc[6] -= c[17];
-  acc[7] -= c[18];
-  acc[8] -= c[19];
-  acc[9] -= c[20];
-  acc[10] -= c[21];
-  acc[11] -= c[22];
-
-  /* s9 = (0, 0, 0, 0, 0, 0, 0, c23, c22, c21, c20, 0) - subtract */
-  acc[1] -= c[20];
-  acc[2] -= c[21];
-  acc[3] -= c[22];
-  acc[4] -= c[23];
-
-  /* s10 = (0, 0, 0, 0, 0, 0, 0, c23, c23, 0, 0, 0) - subtract */
-  acc[3] -= c[23];
-  acc[4] -= c[23];
-
-  /* Carry propagation with signed arithmetic. */
-  for (int i = 0; i < 11; ++i) {
-    int64_t carry = acc[i] >> 32;
-    acc[i] = acc[i] & 0xFFFFFFFFLL;
-    acc[i + 1] += carry;
-  }
-
-  /* Fold the signed top carry back in: 2^384 = 2^128 + 2^96 - 2^32 + 1 (mod
-   * p), i.e. H * 2^384 adds H to words 0, 3, 4 and subtracts it from word 1.
-   * Fixed work, no data-dependent branches (field values may be secret).
-   *
-   * Bound: the sum above is in (-3 * 2^384, 8 * 2^384), so after the carry
-   * propagation |H| <= 8 and the first fold leaves a value in
-   * (-2^133, 2^384 + 2^133). Its carry H' is then -1, 0 or 1, and the second
-   * fold lands in [0, 2^384) (for H' = 1 the low part is < 2^133, for H' = -1
-   * it is > 2^384 - 2^133). */
-  for (int pass = 0; pass < 2; ++pass) {
-    int64_t h = acc[11] >> 32;
-    acc[11] &= 0xFFFFFFFFLL;
-    acc[0] += h;
-    acc[1] -= h;
-    acc[3] += h;
-    acc[4] += h;
-    for (int i = 0; i < 11; ++i) {
-      int64_t carry = acc[i] >> 32;
-      acc[i] = acc[i] & 0xFFFFFFFFLL;
-      acc[i + 1] += carry;
-    }
-  }
-
-  /* Convert back to 64-bit limbs */
-  uint64_t res[6];
-  res[0] = ((uint64_t)(uint32_t)acc[1] << 32) | (uint32_t)acc[0];
-  res[1] = ((uint64_t)(uint32_t)acc[3] << 32) | (uint32_t)acc[2];
-  res[2] = ((uint64_t)(uint32_t)acc[5] << 32) | (uint32_t)acc[4];
-  res[3] = ((uint64_t)(uint32_t)acc[7] << 32) | (uint32_t)acc[6];
-  res[4] = ((uint64_t)(uint32_t)acc[9] << 32) | (uint32_t)acc[8];
-  res[5] = ((uint64_t)(uint32_t)acc[11] << 32) | (uint32_t)acc[10];
-
-  /* Final reduction: res < 2^384 < 2p, so one branchless subtraction. */
+  /* 4. Final reduction: v < 2^384 < 2p, so one branchless subtraction. */
   {
     uint64_t borrow = 0;
     uint64_t sub[6];
-    sub[0] = fio_math_subc64(res[0], FIO___P384_P[0], 0, &borrow);
-    sub[1] = fio_math_subc64(res[1], FIO___P384_P[1], borrow, &borrow);
-    sub[2] = fio_math_subc64(res[2], FIO___P384_P[2], borrow, &borrow);
-    sub[3] = fio_math_subc64(res[3], FIO___P384_P[3], borrow, &borrow);
-    sub[4] = fio_math_subc64(res[4], FIO___P384_P[4], borrow, &borrow);
-    sub[5] = fio_math_subc64(res[5], FIO___P384_P[5], borrow, &borrow);
-    const uint64_t keep = (uint64_t)0 - borrow; /* ~0 if res < p */
+    sub[0] = fio_math_subc64(v[0], FIO___P384_P[0], 0, &borrow);
+    sub[1] = fio_math_subc64(v[1], FIO___P384_P[1], borrow, &borrow);
+    sub[2] = fio_math_subc64(v[2], FIO___P384_P[2], borrow, &borrow);
+    sub[3] = fio_math_subc64(v[3], FIO___P384_P[3], borrow, &borrow);
+    sub[4] = fio_math_subc64(v[4], FIO___P384_P[4], borrow, &borrow);
+    sub[5] = fio_math_subc64(v[5], FIO___P384_P[5], borrow, &borrow);
+    /* ~0 if v < p */
+    const uint64_t keep = fio___p384_ct_opaque((uint64_t)0 - borrow);
     for (int i = 0; i < 6; ++i)
-      res[i] = fio_ct_mux64(keep, res[i], sub[i]);
+      r[i] = fio_ct_mux64(keep, v[i], sub[i]);
   }
-
-  r[0] = res[0];
-  r[1] = res[1];
-  r[2] = res[2];
-  r[3] = res[3];
-  r[4] = res[4];
-  r[5] = res[5];
 }
 
 /** Field multiplication: r = a * b mod p */
@@ -704,7 +632,7 @@ FIO_IFUNC void fio___p384_scalar_sub_n_if(fio___p384_scalar_s a,
                                           uint64_t cond) {
   uint64_t borrow = 0;
   uint64_t s[6];
-  const uint64_t mask = (uint64_t)0 - (cond & 1);
+  const uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - (cond & 1));
   s[0] = fio_math_subc64(a[0], FIO___P384_N[0], 0, &borrow);
   s[1] = fio_math_subc64(a[1], FIO___P384_N[1], borrow, &borrow);
   s[2] = fio_math_subc64(a[2], FIO___P384_N[2], borrow, &borrow);
@@ -763,7 +691,8 @@ FIO_SFUNC void fio___p384_scalar_reduce(fio___p384_scalar_s r,
   /* at most two conditional subtractions of n */
   for (size_t round = 0; round < 2; ++round) {
     const uint64_t borrow = fio_math_sub(s, rr, n7, 7);
-    const uint64_t mask = borrow - 1; /* all ones when rr >= n */
+    /* all ones when rr >= n */
+    const uint64_t mask = fio___p384_ct_opaque(borrow - 1);
     for (size_t i = 0; i < 7; ++i)
       rr[i] = fio_ct_mux64(mask, s[i], rr[i]);
   }
@@ -1062,7 +991,8 @@ FIO_SFUNC void fio___p384_point_add_mixed(fio___p384_point_jacobian_s *r,
 FIO_IFUNC void fio___p384_point_cswap(fio___p384_point_jacobian_s *a,
                                       fio___p384_point_jacobian_s *b,
                                       uint64_t swap) {
-  const uint64_t mask = (uint64_t)0 - swap; /* 0x000...0 or 0xFFF...F */
+  /* 0x000...0 or 0xFFF...F */
+  const uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - swap);
   for (int i = 0; i < 6; ++i) {
     uint64_t tmp = mask & (a->x[i] ^ b->x[i]);
     a->x[i] ^= tmp;
@@ -1222,7 +1152,7 @@ FIO_SFUNC void fio___p384_point_mul(fio___p384_point_jacobian_s *r,
 
   for (int i = 383; i >= 0; --i) {
     const uint64_t b = (k[i >> 6] >> (i & 63)) & 1ULL;
-    const uint64_t bmask = (uint64_t)0 - b;
+    const uint64_t bmask = fio___p384_ct_opaque((uint64_t)0 - b);
     fio___p384_point_cswap(&r0, &r1, b);
     fio___p384_point_double_ct(&d, &r0);
     for (int j = 0; j < 6; ++j)

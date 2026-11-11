@@ -68,6 +68,8 @@ The `fio-stl.h` header is **Auto-Generated** - do **not** edit it.
 
 Any new features or changes should be made in the individual headers placed in the `./fio-stl` **folder**. This avoids manual edits and ensures consistency during the generation process.
 
+When a module includes the library recursively (to generate types it depends on), the included code is forced back to `static` linkage. Define `FIO___RECURSIVE_INCLUDE` as `99` before such a recursive `#include` to keep the original `SFUNC`/`IFUNC` linkage instead.
+
 #### Numbering Scheme for Header Files
 
 The numbering at the beginning of the header filenames serves a dual purpose:

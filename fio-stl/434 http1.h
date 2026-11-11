@@ -620,7 +620,8 @@ FIO_SFUNC void fio___http1_on_attach_client(fio_io_s *io) {
 HTTP/1 Controller
 ***************************************************************************** */
 FIO_SFUNC int fio___http_controller_get_fd(fio_http_s *h) {
-  return fio_io_fd(fio_http_io(h));
+  fio_io_s *io = fio_http_io(h);
+  return io ? (int)fio_io_fd(io) : (int)FIO_SOCKET_INVALID;
 }
 
 /* Returns true for HTTP/1.0 handles (anything else is HTTP/1.1). */

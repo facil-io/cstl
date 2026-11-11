@@ -10,6 +10,7 @@ its translation unit) fails the build.
 #define FIO_EVERYTHING
 #define FIO_EXTERN
 #include "fio-stl/include.h"
+#include "mem-sys.h"
 
 #define EXTERN_SPLIT_CHECK(cond, ...)                                          \
   do {                                                                         \
@@ -21,6 +22,28 @@ its translation unit) fails the build.
 
 int main(int argc, char const *argv[]) {
   (void)argc, (void)argv;
+
+  /* One core backend serves allocations acquired from either TU. Exhausting
+   * a small forced-static pool here must also exhaust the impl TU entry point.
+   */
+  {
+    const size_t page = (size_t)1 << FIO_MEM_PAGE_SIZE_LOG;
+    uint8_t *p = (uint8_t *)test_mem_sys_from_impl(page);
+    EXTERN_SPLIT_CHECK(p, "core backend allocation from implementation TU");
+    p[0] = 0x5A;
+#ifdef FIO_MEM_SYS_FORCE_STATIC
+    const size_t capacity = (size_t)1 << FIO_MEM_SYS_STATIC_SIZE_LOG;
+    void *middle = fio_mem_sys_alloc(capacity / 2, 0);
+    void *tail = fio_mem_sys_alloc(capacity / 2 - page, 0);
+    EXTERN_SPLIT_CHECK(middle && tail, "shared core backend capacity");
+    EXTERN_SPLIT_CHECK(!test_mem_sys_from_impl(page), "duplicate core pool");
+    fio_mem_sys_free(middle, capacity / 2);
+    fio_mem_sys_free(tail, capacity / 2 - page);
+#endif
+    uint8_t *q = (uint8_t *)fio_mem_sys_realloc(p, page, page * 2, 0);
+    EXTERN_SPLIT_CHECK(q && q[0] == 0x5A, "cross-TU realloc");
+    fio_mem_sys_free(q, page * 2);
+  }
 
   /* FIOBJ big numbers, floats and data (static ref-counted helper types) */
   FIOBJ n = fiobj_num_new((intptr_t)1 << 62);

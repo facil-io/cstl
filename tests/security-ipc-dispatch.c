@@ -49,7 +49,7 @@ int main(void) {
   FIO_ASSERT(calls[0] == 2 && calls[1] == 4 && calls[2] == 2,
              "callback routing changed: %u/%u/%u",
              calls[0], calls[1], calls[2]);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fprintf(stderr, "\t* IPC typed callback dispatch checks passed\n");
   return 0;
 }

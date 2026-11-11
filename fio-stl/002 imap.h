@@ -353,6 +353,26 @@ iMap Creation Macro
     while (a->w && !is_valid_fn((a->ary + a->w - 1)))                          \
       --a->w;                                                                  \
     return 0;                                                                  \
+  }                                                                            \
+  /** Removes and returns an object. Returns all zeros on error/missing. */    \
+  FIO_IFUNC array_type FIO_NAME(array_name,                                    \
+                                extract)(FIO_NAME(array_name, s) * a,          \
+                                         array_type obj) {                     \
+    array_type old = (array_type){0};                                          \
+    array_type zeroed_ = (array_type){0};                                      \
+    if (!a || !is_valid_fn((&obj)) || is_valid_fn((&zeroed_)))                 \
+      return old;                                                              \
+    FIO_NAME(array_name, seeker_s) s = FIO_NAME(array_name, seek)(a, &obj);    \
+    if (s.pos >= a->w)                                                         \
+      return old;                                                              \
+    old = a->ary[s.pos];                                                       \
+    a->ary[s.pos] = zeroed_;                                                   \
+    FIO_NAME(array_name, imap)(a)[s.ipos] = (imap_type)(~(imap_type)0);        \
+    --a->count;                                                                \
+    if (!is_valid_fn((&zeroed_)))                                              \
+      while (a->w && !is_valid_fn((a->ary + a->w - 1)))                        \
+        --a->w;                                                                \
+    return old;                                                                \
   }
 
 #ifndef FIO_TYPEDEF_IMAP_REALLOC

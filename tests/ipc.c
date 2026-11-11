@@ -370,7 +370,7 @@ static void test_ipc_data_integrity(void) {
                  .udata = test_udata,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO1((char *)test_data)));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked");
@@ -394,7 +394,7 @@ static void test_ipc_data_integrity(void) {
                  .udata = NULL,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked for empty data");
@@ -417,7 +417,7 @@ static void test_ipc_data_integrity(void) {
                  .data = FIO_IPC_DATA(
                      FIO_BUF_INFO2((char *)binary_data, binary_len)));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked for binary data");
@@ -449,7 +449,7 @@ static void test_ipc_master_execution(void) {
     FIO_ASSERT(fio___test_ipc_call_count == 0,
                "call should be deferred, not immediate");
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked after queue processing");
@@ -467,7 +467,7 @@ static void test_ipc_master_execution(void) {
                    .data = FIO_IPC_DATA(FIO_BUF_INFO0));
     }
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 5,
                "all 5 call callbacks should be invoked");
@@ -489,7 +489,7 @@ static void test_ipc_reply_mechanism(void) {
                  .udata = NULL,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked");
@@ -509,7 +509,7 @@ static void test_ipc_reply_mechanism(void) {
                  .udata = NULL,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked");
@@ -566,7 +566,7 @@ static void test_ipc_broadcast(void) {
                   .udata = NULL,
                   .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 0,
                "local broadcast with NULL call should be no-op");
@@ -582,7 +582,7 @@ static void test_ipc_broadcast(void) {
                   .udata = NULL,
                   .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
   }
 }
 
@@ -696,7 +696,7 @@ static void test_ipc_callbacks(void) {
                  .udata = test_udata,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO1((char *)"callback_test")));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1, "call should be invoked once");
     FIO_ASSERT(
@@ -716,7 +716,7 @@ static void test_ipc_callbacks(void) {
                  .udata = (void *)0xABCDEF00,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO1((char *)"callback_test")));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1, "call should be invoked once");
     FIO_ASSERT(fio___test_ipc_reply_count == 0,
@@ -735,7 +735,7 @@ static void test_ipc_callbacks(void) {
                  .udata = NULL,
                  .data = FIO_IPC_DATA(FIO_BUF_INFO0));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call should be invoked even with NULL reply/done");
@@ -769,7 +769,7 @@ static void test_ipc_multi_buffer_data(void) {
                      FIO_BUF_INFO1((char *)middle),
                      FIO_BUF_INFO2((char *)&number2, sizeof(number2))));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked for multi-buffer data");
@@ -841,7 +841,7 @@ static void test_ipc_multi_buffer_data(void) {
                      FIO_BUF_INFO2((char *)&short_val, sizeof(short_val)),
                      FIO_BUF_INFO1((char *)suffix)));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked for 5-buffer data");
@@ -875,7 +875,7 @@ static void test_ipc_multi_buffer_data(void) {
                                       FIO_BUF_INFO0,
                                       FIO_BUF_INFO1((char *)part2)));
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_ipc_call_count == 1,
                "call callback should be invoked");
@@ -1099,7 +1099,7 @@ static void test_ipc_reply_fresh_id(void) {
   fio_ipc_reply(req, .done = 0);
   fio_ipc_reply(req, .done = 0);
   fio_ipc_reply(req, .id = 77, .done = 1);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_reply_count == 3, "replies delivered locally");
   FIO_ASSERT(fio___test_reply_ids[0] != req->id &&
                  fio___test_reply_ids[1] != req->id &&
@@ -1257,7 +1257,7 @@ static void test_ipc_rpc_opcode_registration(void) {
 
     fio___ipc_opcode_task(msg, NULL);
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_rpc_opcode_called == 1,
                "op-code handler should be called once (called %d times)",
@@ -1284,7 +1284,7 @@ static void test_ipc_rpc_opcode_registration(void) {
 
     fio___ipc_opcode_task(msg, NULL);
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_rpc_opcode_called == 1,
                "second op-code handler should be called");
@@ -1310,7 +1310,7 @@ static void test_ipc_rpc_opcode_registration(void) {
             test_opcode);
     fio___ipc_opcode_task(msg, NULL);
 
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 
     FIO_ASSERT(fio___test_rpc_opcode_called == 0,
                "removed op-code should not call handler");
@@ -1690,7 +1690,7 @@ static fio_io_s *fio___test_lifecycle_attach(fio_socket_i fds[2]) {
   fio___test_lifecycle_io =
       fio_io_attach_fd(fds[0], &FIO___IPC.protocol_rpc_hello, NULL, NULL);
   FIO_ASSERT(fio___test_lifecycle_io != NULL, "attach RPC peer");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   return fio___test_lifecycle_io;
 }
 
@@ -1749,7 +1749,7 @@ static void test_ipc_cluster_lifecycle(void) {
                             fio___test_lifecycle_uuid.u8,
                             16) == 0,
              "dup retains UUID and IO, not an outgoing message");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio_io_protocol(fio___test_lifecycle_io) ==
                  &FIO___IPC.protocol_rpc,
              "declared peer moves to the broadcast protocol");
@@ -1762,7 +1762,7 @@ static void test_ipc_cluster_lifecycle(void) {
   fio___ipc_on_rpc_master(request, fio_io_dup(fio___test_lifecycle_io));
   FIO_ASSERT(fio___test_lifecycle_opcode_calls == 1,
              "normal opcode request dispatches to application handler");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
 
   /* A replayed declaration (new connection, within the window) is dropped. */
   {
@@ -1770,12 +1770,12 @@ static void test_ipc_cluster_lifecycle(void) {
     fio_socket_i rfds[2];
     fio_io_s *rio = fio___test_lifecycle_attach(rfds);
     fio___ipc_on_rpc_master(replay, fio_io_dup(rio));
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(fio___test_lifecycle_attached[0] == 1 &&
                    fio_io_protocol(rio) == &FIO___IPC.protocol_rpc_hello,
                "replayed declaration is filtered");
     fio_io_close_now(rio);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_sock_close(rfds[1]);
     fio___test_lifecycle_io = first;
   }
@@ -1794,7 +1794,7 @@ static void test_ipc_cluster_lifecycle(void) {
         fio___test_proof_frame(&other,
                                fio___ipc_cluster_parser(rio)->challenge + 1),
         fio_io_dup(rio));
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(fio___test_lifecycle_attached[0] == 1 &&
                    fio_io_protocol(hold) == &FIO___IPC.protocol_rpc_hello &&
                    !fio_io_is_open(hold) &&
@@ -1803,7 +1803,7 @@ static void test_ipc_cluster_lifecycle(void) {
                        (fio___ipc_msg_id_s){other.u64[0], other.u64[1]}),
                "wrong challenge proof is rejected (UUID not registered)");
     fio_io_free(hold);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_sock_close(rfds[1]);
     fio___test_lifecycle_io = first;
   }
@@ -1812,7 +1812,7 @@ static void test_ipc_cluster_lifecycle(void) {
   fio___ipc_on_rpc_master(
       fio___test_lifecycle_hello(&fio___test_lifecycle_uuid),
       fio_io_dup(fio___test_lifecycle_io));
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_lifecycle_attached[0] == 1 &&
                  fio___test_lifecycle_attached[1] == 1 &&
                  !fio___test_lifecycle_detached[0] &&
@@ -1820,7 +1820,7 @@ static void test_ipc_cluster_lifecycle(void) {
              "retained event pins IO and delays both detach notifications");
   fio_ipc_free(fio___test_lifecycle_saved);
   fio___test_lifecycle_saved = NULL;
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_lifecycle_detached[0] == 1 &&
                  fio___test_lifecycle_detached[1] == 1,
              "both detached callbacks arrive after retained event freed");
@@ -1849,7 +1849,7 @@ static void test_ipc_cluster_lifecycle(void) {
                                  (uint64_t)fio_io_last_tick_time() - 60000);
     }
     fio___ipc_on_rpc_master(m, fio_io_dup(io));
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(fio___test_lifecycle_attached[0] == 1 &&
                    fio___test_lifecycle_detached[1] == 1 &&
                    fio___test_lifecycle_opcode_calls == 1 &&
@@ -1860,7 +1860,7 @@ static void test_ipc_cluster_lifecycle(void) {
     if (i == 3)
       fio_io_close_now(hold);
     fio_io_free(hold);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_sock_close(fds[1]);
   }
 
@@ -1873,9 +1873,9 @@ static void test_ipc_cluster_lifecycle(void) {
              "reconnected peer announces to both subscribers");
   fio_ipc_free(fio___test_lifecycle_saved);
   fio___test_lifecycle_saved = NULL;
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_io_close_now(fio___test_lifecycle_io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio___test_lifecycle_detached[0] == 2 &&
                  fio___test_lifecycle_detached[1] == 2,
              "reconnected peer detaches from both subscribers");
@@ -1916,25 +1916,25 @@ static void test_ipc_local_auth(void) {
   fio_io_s *io =
       fio_io_attach_fd(fds[0], &FIO___IPC.protocol_ipc_hello, NULL, NULL);
   FIO_ASSERT(io, "attach local hello connection");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio___test_auth_deliver(io,
                           fio___test_hello_frame(&FIO___IPC.uuid,
                                                  FIO___IPC_ROLE_WORKER,
                                                  fio___ipc_now()));
   fio___test_auth_deliver(io, fio___test_auth_msg());
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   FIO_ASSERT(fio_io_protocol(io) == &FIO___IPC.protocol_ipc,
              "declared connection moves to the broadcast protocol");
   FIO_ASSERT(fio___test_auth_count == 1, "post-declaration message executes");
   fio_io_close_now(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_sock_close(fds[1]);
 
   /* message first, reflected role, foreign instance, stale, future: closed */
   for (size_t i = 0; i < 5; ++i) {
     FIO_ASSERT(!fio_sock_socketpair(fds), "create rejection sockets");
     io = fio_io_attach_fd(fds[0], &FIO___IPC.protocol_ipc_hello, NULL, NULL);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     const uint64_t now = fio___ipc_parser(io)->opened;
     fio_io_s *hold = fio_io_dup(io);
     fio_ipc_s *m =
@@ -1950,13 +1950,13 @@ static void test_ipc_local_auth(void) {
                                             FIO___IPC_ROLE_WORKER,
                                             now + FIO___IPC_LOCAL_DRIFT);
     fio___test_auth_deliver(io, m);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     FIO_ASSERT(!fio_io_is_open(hold) && fio___test_auth_count == 1 &&
                    fio_io_protocol(hold) != &FIO___IPC.protocol_ipc,
                "invalid first message closes the connection (%zu)",
                i);
     fio_io_free(hold);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_sock_close(fds[1]);
   }
 }
@@ -2018,7 +2018,7 @@ static void test_ipc_security_regressions(void) {
     FIO_ASSERT(!fio_sock_socketpair(fds), "create pre-auth sockets");
     fio_io_s *io =
         fio_io_attach_fd(fds[0], &FIO___IPC.protocol_ipc_hello, NULL, NULL);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_io_s *hold = fio_io_dup(io);
     fio___ipc_parser_s *p = fio___ipc_parser(io);
     char hdr[8] = {0};
@@ -2036,7 +2036,7 @@ static void test_ipc_security_regressions(void) {
                i);
     fio_io_close_now(hold);
     fio_io_free(hold);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
     fio_sock_close(fds[1]);
   }
 }

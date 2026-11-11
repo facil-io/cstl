@@ -74,10 +74,10 @@ static void test_env_initializers(void) {
   static fio_io_protocol_s protocol = {0};
   fio_io_s *io = fio_io_attach_fd(fds[0], &protocol, NULL, NULL);
   FIO_ASSERT(io, "IO attach failed");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   test_concurrent_env(io);
   fio_io_close_now(io);
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fio_sock_close(fds[1]);
 }
 #else
@@ -113,7 +113,7 @@ int main(void) {
                                 .name = FIO_BUF_INFO1("conditional")),
              "unconditional remove (second value)");
   FIO_ASSERT(closed[2] == 1, "unconditional callback count");
-  fio_queue_perform_all(fio_io_queue());
+  fio___io_queue_perform_all();
   fprintf(stderr, "security-io-env: passed\n");
   return 0;
 }

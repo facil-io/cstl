@@ -32,8 +32,6 @@ support in [DEFLATE / Gzip](./162 deflate.md).
   storage, writing, static-file responses, logging, MIME lookup, and
   controller hooks.
 
-Names prefixed with `fio___` are private and not part of the API.
-
 ---
 
 ## Connection Model

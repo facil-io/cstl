@@ -30,6 +30,8 @@ private keys from PEM-encoded files. It supports:
 - PKCS#8 private keys ("PRIVATE KEY" label)
 - Legacy RSA private keys ("RSA PRIVATE KEY" label - PKCS#1)
 - Legacy EC private keys ("EC PRIVATE KEY" label - SEC1)
+- ML-DSA-44 PKCS#8 private keys (RFC 9881), when the FIO_MLDSA module is
+  included: the seed, expandedKey and both formats
 
 PEM format (RFC 7468):
   -----BEGIN <label>-----
@@ -50,6 +52,7 @@ typedef enum {
   FIO_PEM_KEY_ECDSA_P256 = 2,
   FIO_PEM_KEY_ED25519 = 3,
   FIO_PEM_KEY_ECDSA_P384 = 4,
+  FIO_PEM_KEY_MLDSA44 = 5, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_pem_key_type_e;
 
 /** Parsed PEM block */
@@ -103,8 +106,30 @@ typedef struct {
       uint8_t public_key[32];  /**< Ed25519 public key (optional) */
       int has_public_key;      /**< 1 if public_key is populated */
     } ed25519;
+    /** ML-DSA-44 (RFC 9881). Sizes are FIO_MLDSA44_SECRETKEYBYTES,
+     * FIO_MLDSA44_PUBLICKEYBYTES and FIO_MLDSA44_SEEDBYTES; the member exists
+     * in every build so the layout doesn't depend on FIO_MLDSA. */
+    struct {
+      uint8_t sk[2560]; /**< expanded secret key (FIPS 204 skEncode) */
+      uint8_t pk[1312]; /**< public key, always derived and checked */
+      uint8_t seed[32]; /**< seed (xi), valid when `has_seed` is set */
+      uint8_t has_seed; /**< 1 for the seed and both formats */
+    } mldsa44;
   };
 } fio_pem_private_key_s;
+
+FIO_ASSERT_STATIC(sizeof(((fio_pem_private_key_s *)0)->mldsa44) <=
+                      sizeof(((fio_pem_private_key_s *)0)->rsa),
+                  "the ML-DSA-44 key must not grow fio_pem_private_key_s");
+#if defined(H___FIO_MLDSA___H)
+FIO_ASSERT_STATIC(sizeof(((fio_pem_private_key_s *)0)->mldsa44.sk) ==
+                          FIO_MLDSA44_SECRETKEYBYTES &&
+                      sizeof(((fio_pem_private_key_s *)0)->mldsa44.pk) ==
+                          FIO_MLDSA44_PUBLICKEYBYTES &&
+                      sizeof(((fio_pem_private_key_s *)0)->mldsa44.seed) ==
+                          FIO_MLDSA44_SEEDBYTES,
+                  "fio_pem_private_key_s.mldsa44 sizes");
+#endif
 
 /* *****************************************************************************
 PEM Parser API
@@ -170,6 +195,14 @@ SFUNC void fio_pem_certificate_free(fio_x509_cert_s *cert);
  * EC keys may be P-256 (`FIO_PEM_KEY_ECDSA_P256`) or P-384
  * (`FIO_PEM_KEY_ECDSA_P384`); the curve comes from the namedCurve OID or,
  * when a legacy SEC1 key omits it, from the scalar length (32 / 48 bytes).
+ *
+ * With the FIO_MLDSA module, PKCS#8 ML-DSA-44 keys (`FIO_PEM_KEY_MLDSA44`,
+ * RFC 9881) load from the seed, expandedKey or both formats. The public key
+ * is always derived and checked (see the module documentation); without the
+ * module such keys are rejected as an unknown algorithm.
+ *
+ * A non-NULL `key` is zeroed first, so it holds no key material after any
+ * failure (and no stale fields from a previous key after success).
  *
  * @param key Output private key structure
  * @param pem_data PEM-encoded private key data
@@ -686,10 +719,10 @@ FIO_SFUNC int fio___pem_parse_ec_private_key(fio_pem_private_key_s *key,
     if (fio_der_iterator_next(&it, &e) ||
         fio___pem_der_whole(&inner, e.data, e.len, 0x06))
       return -1;
-    oid_val = fio___der_oid_value(&inner);
-    if (fio___der_oid_eq(oid_val, FIO_X509_OID_SECP256R1))
+    oid_val = fio_der_oid_value(&inner);
+    if (fio_der_oid_eq(oid_val, FIO_X509_OID_SECP256R1))
       named = FIO_PEM_KEY_ECDSA_P256;
-    else if (fio___der_oid_eq(oid_val, FIO_X509_OID_SECP384R1))
+    else if (fio_der_oid_eq(oid_val, FIO_X509_OID_SECP384R1))
       named = FIO_PEM_KEY_ECDSA_P384;
     else
       return -1;
@@ -745,6 +778,89 @@ FIO_SFUNC int fio___pem_parse_ec_private_key(fio_pem_private_key_s *key,
 }
 
 /* *****************************************************************************
+Implementation - ML-DSA-44 Private Key Parsing (RFC 9881)
+***************************************************************************** */
+#if defined(H___FIO_MLDSA___H) && defined(H___FIO_DER___H)
+
+/**
+ * Loads an ML-DSA-44 privateKey CHOICE (RFC 9881 Section 6). `der` / `len`
+ * hold the contents of the PKCS#8 privateKey OCTET STRING, which must be
+ * exactly one minimally encoded CHOICE (the lengths are fixed):
+ *
+ *   seed        [0] IMPLICIT OCTET STRING (SIZE (32))   80 20 ...
+ *   expandedKey OCTET STRING (SIZE (2560))              04 82 0A 00 ...
+ *   both        SEQUENCE { seed OCTET STRING (32),       30 82 0A 26
+ *                          expandedKey OCTET STRING (2560) }
+ *
+ * seed: the key pair is derived (KeyGen_internal). expandedKey: the public
+ * key is derived with `fio_mldsa44_public_key` (s1 / s2 range, t0 and tr
+ * checks; K is not checkable). both: the key pair is derived from the seed
+ * and the derived expanded key must equal the stored one byte for byte.
+ * A v2 publicKey (`pub`, its whole TLV) must be the derived public key:
+ * 81 82 05 21 00 || pk.
+ *
+ * Precondition: `key` is zeroed (`fio_pem_parse_private_key` does so).
+ * Malformed encodings are rejected before `key` is written; once it is
+ * written, any failure wipes the ML-DSA fields and resets the type.
+ */
+FIO_SFUNC int fio___pem_parse_mldsa44(fio_pem_private_key_s *key,
+                                      const uint8_t *der,
+                                      size_t len,
+                                      const uint8_t *pub,
+                                      size_t pub_len) {
+  static const uint8_t h_seed[] = {0x80, 0x20};
+  static const uint8_t h_exp[] = {0x04, 0x82, 0x0A, 0x00};
+  static const uint8_t h_both[] = {0x30, 0x82, 0x0A, 0x26, 0x04, 0x20};
+  static const uint8_t h_pub[] = {0x81, 0x82, 0x05, 0x21, 0x00};
+  const uint8_t *seed = NULL, *expanded = NULL;
+  uint8_t diff = 0;
+  if (len == 2 + FIO_MLDSA44_SEEDBYTES && !FIO_MEMCMP(der, h_seed, 2)) {
+    seed = der + 2;
+  } else if (len == 4 + FIO_MLDSA44_SECRETKEYBYTES &&
+             !FIO_MEMCMP(der, h_exp, 4)) {
+    expanded = der + 4;
+  } else if (len == 6 + FIO_MLDSA44_SEEDBYTES + 4 +
+                        FIO_MLDSA44_SECRETKEYBYTES &&
+             !FIO_MEMCMP(der, h_both, 6) &&
+             !FIO_MEMCMP(der + 6 + FIO_MLDSA44_SEEDBYTES, h_exp, 4)) {
+    seed = der + 6;
+    expanded = der + 6 + FIO_MLDSA44_SEEDBYTES + 4;
+  } else {
+    return -1;
+  }
+  if (pub && (pub_len != 5 + FIO_MLDSA44_PUBLICKEYBYTES ||
+              FIO_MEMCMP(pub, h_pub, 5)))
+    return -1;
+
+  key->type = FIO_PEM_KEY_MLDSA44;
+  if (seed) {
+    if (fio_mldsa44_keypair_derand(key->mldsa44.pk, key->mldsa44.sk, seed))
+      goto fail;
+    FIO_MEMCPY(key->mldsa44.seed, seed, FIO_MLDSA44_SEEDBYTES);
+    key->mldsa44.has_seed = 1;
+    if (expanded) {
+      for (size_t i = 0; i < FIO_MLDSA44_SECRETKEYBYTES; ++i)
+        diff |= (uint8_t)(key->mldsa44.sk[i] ^ expanded[i]);
+      if (diff)
+        goto fail;
+    }
+  } else {
+    FIO_MEMCPY(key->mldsa44.sk, expanded, FIO_MLDSA44_SECRETKEYBYTES);
+    if (fio_mldsa44_public_key(key->mldsa44.pk, key->mldsa44.sk))
+      goto fail;
+  }
+  if (pub &&
+      FIO_MEMCMP(pub + 5, key->mldsa44.pk, FIO_MLDSA44_PUBLICKEYBYTES))
+    goto fail;
+  return 0;
+fail:
+  fio_secure_zero(&key->mldsa44, sizeof(key->mldsa44));
+  key->type = FIO_PEM_KEY_UNKNOWN;
+  return -1;
+}
+#endif /* H___FIO_MLDSA___H && H___FIO_DER___H */
+
+/* *****************************************************************************
 Implementation - PKCS#8 Private Key Parsing
 ***************************************************************************** */
 
@@ -771,6 +887,8 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
   fio_der_element_s seq, alg, oid, params, priv, e;
   fio_der_iterator_s it, alg_it;
   int has_params = 0;
+  const uint8_t *pub = NULL; /* v2 publicKey TLV (tag, length, value) */
+  size_t pub_len = 0;
   if (!key || fio___pem_der_whole(&seq, der, der_len, 0x30))
     return -1;
   fio_der_iterator_init(&it, &seq);
@@ -798,34 +916,36 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
   if (fio___pem_der_peek(&it) == 0xA0 && fio_der_iterator_next(&it, &e))
     return -1;
   if (fio___pem_der_peek(&it) == 0x81) {
+    pub = it.pos;
     if (version != 1 || fio_der_iterator_next(&it, &e) || !e.len || e.data[0])
       return -1;
+    pub_len = (size_t)((e.data + e.len) - pub);
   }
   if (!fio___pem_der_done(&it))
     return -1;
 
-  fio_u128 oid_val = fio___der_oid_value(&oid);
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
+  fio_u128 oid_val = fio_der_oid_value(&oid);
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
     /* parameters: NULL (RFC 8017), tolerate absence */
     if (has_params && (params.tag != 0x05 || params.len))
       return -1;
     return fio___pem_parse_rsa_private_key(key, priv.data, priv.len);
   }
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
     /* parameters: namedCurve, secp256r1 or secp384r1 (RFC 5480) */
     fio_pem_key_type_e curve = FIO_PEM_KEY_UNKNOWN;
     if (!has_params || params.tag != 0x06)
       return -1;
-    if (fio___der_oid_eq(fio___der_oid_value(&params), FIO_X509_OID_SECP256R1))
+    if (fio_der_oid_eq(fio_der_oid_value(&params), FIO_X509_OID_SECP256R1))
       curve = FIO_PEM_KEY_ECDSA_P256;
-    else if (fio___der_oid_eq(fio___der_oid_value(&params),
+    else if (fio_der_oid_eq(fio_der_oid_value(&params),
                               FIO_X509_OID_SECP384R1))
       curve = FIO_PEM_KEY_ECDSA_P384;
     else
       return -1;
     return fio___pem_parse_ec_private_key(key, priv.data, priv.len, curve);
   }
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
     /* parameters MUST be absent; CurvePrivateKey ::= OCTET STRING (RFC 8410).
      * An optional v2 publicKey is not imported (callers derive it). */
     fio_der_element_s seed;
@@ -837,6 +957,16 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
     key->ed25519.has_public_key = 0;
     return 0;
   }
+#if defined(H___FIO_MLDSA___H)
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ML_DSA_44)) {
+    /* parameters MUST be absent, NULL included (RFC 9881 Section 2) */
+    if (has_params)
+      return -1;
+    return fio___pem_parse_mldsa44(key, priv.data, priv.len, pub, pub_len);
+  }
+#endif /* without FIO_MLDSA: an unknown algorithm */
+  (void)pub; /* used by ML-DSA-44 only */
+  (void)pub_len;
   return -1; /* Unknown algorithm */
 #endif
 }
@@ -848,10 +978,11 @@ Implementation - Main Private Key Parser
 SFUNC int fio_pem_parse_private_key(fio_pem_private_key_s *key,
                                     const char *pem_data,
                                     size_t pem_len) {
-  if (!key || !pem_data || pem_len == 0)
+  if (!key)
     return -1;
-
-  FIO_MEMSET(key, 0, sizeof(*key));
+  FIO_MEMSET(key, 0, sizeof(*key)); /* every failure leaves `key` zeroed */
+  if (!pem_data || pem_len == 0)
+    return -1;
 
   /* Allocate buffer for DER data */
   size_t der_buf_len = pem_len;

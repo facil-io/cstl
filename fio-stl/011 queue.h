@@ -1,7 +1,7 @@
 /* ************************************************************************* */
 #if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
 #define FIO___DEV___           /* Development inclusion - ignore line */
-#define FIO_QUEUE              /* Development inclusion - ignore line */
+#define FIO_QUEUE             /* Development inclusion - ignore line */
 #include "./include.h"         /* Development inclusion - ignore line */
 #endif                         /* Development inclusion - ignore line */
 /* *****************************************************************************
@@ -23,96 +23,58 @@ Copyright and License: see header file (000 copyright.h) or top of file
 Queue Type(s)
 ***************************************************************************** */
 
-/* Note: FIO_QUEUE_TASKS_PER_ALLOC can't be more than 65535 */
-#ifndef FIO_QUEUE_TASKS_PER_ALLOC
-#if UINTPTR_MAX <= 0xFFFFFFFF
-/* a task ring chunk (12 + 338 * 12 = 4068 bytes) fits a 4 KiB page */
-#define FIO_QUEUE_TASKS_PER_ALLOC 338
-#else
-/* a task ring chunk (16 + 168 * 24 = 4048 bytes) fits a 4 KiB page */
-#define FIO_QUEUE_TASKS_PER_ALLOC 168
+#ifndef FIO_QUEUE_RESERVED_TASK_COUNT
+/** The maximum number of tasks the queue could hold. */
+#define FIO_QUEUE_RESERVED_TASK_COUNT 524288
 #endif
+
+#ifndef FIO_QUEUE_DYNAMIC_ALLOC
+#define FIO_QUEUE_DYNAMIC_ALLOC 1
 #endif
 
 /** Task information */
 typedef struct {
   /** The function to call */
-  void (*fn)(void *, void *);
-  /** User opaque data */
+  void (*fn)(void *udata1, void *udata2);
+  /** Opaque user data pointer */
   void *udata1;
-  /** User opaque data */
+  /** Opaque user data pointer */
   void *udata2;
 } fio_queue_task_s;
 
-/* internal use */
-typedef struct fio___task_ring_s {
-  uint16_t r;   /* reader position */
-  uint16_t w;   /* writer position */
-  uint16_t dir; /* direction */
-  struct fio___task_ring_s *next;
-  fio_queue_task_s buf[FIO_QUEUE_TASKS_PER_ALLOC];
-} fio___task_ring_s;
-
 /** The queue object - should be considered opaque (or, at least, read only). */
 typedef struct {
-  /** task read pointer. */
-  fio___task_ring_s *r;
-  /** task write pointer. */
-  fio___task_ring_s *w;
-  /** the number of tasks waiting to be performed. */
-  uint32_t count;
-  /** global queue lock. */
-  FIO___LOCK_TYPE lock;
+  struct {
+    /** Head / Tail lock. */
+    fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
+    /** Current block (block[0].udata1 links to the next block). */
+    fio_queue_task_s *volatile tasks;
+    /** Index of the last pushed (head, release) / popped (tail) task. */
+    volatile size_t pos;
+    char padding___[FIO_CACHE_LINE_SIZE -
+                    (sizeof(size_t) + sizeof(fio_queue_task_s *))];
+  } head, tail;
+  /** Global lock (consumer list) */
+  fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
   /** linked lists of consumer threads. */
   FIO_LIST_NODE consumers;
-  /** main ring buffer associated with the queue. */
-  fio___task_ring_s mem;
+  /** Workers waiting (or about to wait) on a group condition variable. */
+  volatile size_t sleepers;
 } fio_queue_s;
-
-typedef struct {
-  FIO_LIST_NODE node;
-  fio_queue_s *queue;
-  fio_thread_t thread;
-  fio_thread_mutex_t mutex;
-  fio_thread_cond_t cond;
-  size_t workers;
-  /** number of workers waiting (or about to wait) on `cond`. */
-  size_t sleeping;
-  volatile unsigned stop;
-} fio___thread_group_s;
 
 /* *****************************************************************************
 Queue API
 ***************************************************************************** */
 
-#if FIO_USE_THREAD_MUTEX_TMP
 /** May be used to initialize global, static memory, queues. */
-#define FIO_QUEUE_STATIC_INIT(queue)                                           \
-  {                                                                            \
-    .r = &(queue).mem, .w = &(queue).mem,                                      \
-    .lock = (fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT,                         \
-    .consumers = FIO_LIST_INIT((queue).consumers),                             \
-  }
-#else
-/** May be used to initialize global, static memory, queues. */
-#define FIO_QUEUE_STATIC_INIT(queue)                                           \
-  {                                                                            \
-    .r = &(queue).mem, .w = &(queue).mem, .lock = FIO_LOCK_INIT,               \
-    .consumers = FIO_LIST_INIT((queue).consumers),                             \
-  }
-#endif
+#define FIO_QUEUE_STATIC_INIT(queue)                                          \
+  { .consumers = FIO_LIST_INIT((queue).consumers), }
 
 /** Initializes a fio_queue_s object. */
 FIO_IFUNC void fio_queue_init(fio_queue_s *q);
 
 /** Destroys a queue and re-initializes it, after freeing any used resources. */
 SFUNC void fio_queue_destroy(fio_queue_s *q);
-
-/** Creates a new queue object (allocated on the heap). */
-SFUNC fio_queue_s *fio_queue_new(void);
-
-/** Frees a queue object after calling fio_queue_destroy. */
-SFUNC void fio_queue_free(fio_queue_s *q);
 
 /** Pushes a task to the queue. Returns -1 on error. */
 SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
@@ -121,21 +83,11 @@ SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
  * Pushes a task to the queue, offering named arguments for the task.
  * Returns -1 on error.
  */
-#define fio_queue_push(q, ...)                                                 \
+#define fio_queue_push(q, ...)                                                \
   fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
 
-/** Pushes a task to the head of the queue. Returns -1 on error (no memory). */
-SFUNC int fio_queue_push_urgent(fio_queue_s *q, fio_queue_task_s task);
-
-/**
- * Pushes a task to the queue, offering named arguments for the task.
- * Returns -1 on error.
- */
-#define fio_queue_push_urgent(q, ...)                                          \
-  fio_queue_push_urgent((q), (fio_queue_task_s){__VA_ARGS__})
-
-/** Pops a task from the queue (FIFO). Returns a NULL task on error. */
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q);
+/** Tries to perform a task from the queue. Returns -1 if no task performed. */
+SFUNC int fio_queue_perform_try(fio_queue_s *q);
 
 /** Performs a task from the queue. Returns -1 on error (queue empty). */
 SFUNC int fio_queue_perform(fio_queue_s *q);
@@ -143,8 +95,8 @@ SFUNC int fio_queue_perform(fio_queue_s *q);
 /** Performs all tasks in the queue. */
 SFUNC void fio_queue_perform_all(fio_queue_s *q);
 
-/** returns the number of tasks in the queue. */
-FIO_IFUNC uint32_t fio_queue_count(fio_queue_s *q);
+/** returns true if the queue appears empty. */
+FIO_IFUNC bool fio_queue_is_empty(fio_queue_s *q);
 
 /** Adds worker / consumer threads to perform the jobs in the queue. */
 SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
@@ -164,7 +116,7 @@ SFUNC size_t fio_queue_workers_stop(fio_queue_s *q);
  */
 SFUNC void fio_queue_workers_join(fio_queue_s *q);
 
-/** Signals all worker threads to go back to work (new tasks added). */
+/** Wakes a worker per group (woken workers wake others while tasks remain). */
 SFUNC void fio_queue_workers_wake(fio_queue_s *q);
 
 /* *****************************************************************************
@@ -174,8 +126,8 @@ Timer Queue Types and API
 typedef struct fio___timer_event_s fio___timer_event_s;
 
 typedef struct {
-  fio___timer_event_s *next;
   FIO___LOCK_TYPE lock;
+  fio___timer_event_s *next;
 } fio_timer_queue_s;
 
 #if FIO_USE_THREAD_MUTEX_TMP
@@ -244,21 +196,14 @@ SFUNC void fio_timer_destroy(fio_timer_queue_s *timer_queue);
 Queue Inline Helpers
 ***************************************************************************** */
 
-/** returns the number of tasks in the queue. */
-FIO_IFUNC FIO___TSAN_AVOID uint32_t fio_queue_count(fio_queue_s *q) {
-  return q->count;
+/** returns true if the queue appears empty (optimistic, unguarded probe). */
+FIO_IFUNC FIO___TSAN_AVOID bool fio_queue_is_empty(fio_queue_s *q) {
+  return q->head.tasks == q->tail.tasks && q->head.pos == q->tail.pos;
 }
 
 /** Initializes a fio_queue_s object. */
 FIO_IFUNC void fio_queue_init(fio_queue_s *q) {
-  /* do this manually, we don't want to reset a whole page */
-  q->r = &q->mem;
-  q->w = &q->mem;
-  q->count = 0;
-  q->consumers = FIO_LIST_INIT(q->consumers);
-  q->lock = FIO___LOCK_INIT;
-  q->mem.next = NULL;
-  q->mem.r = q->mem.w = q->mem.dir = 0;
+  *q = (fio_queue_s)FIO_QUEUE_STATIC_INIT(*q);
 }
 
 /* *****************************************************************************
@@ -306,104 +251,90 @@ Queue Implementation
 ***************************************************************************** */
 #if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
 
+/* Publication: a task's `fn` is its ready flag (release store, acquire load),
+ * so blocks are zeroed. A new block is published by its link
+ * (`block[0].udata1`, release). Consumers only test `fn` at `tail.pos + 1`
+ * (or the link), never reading the producers' (head) cache line. */
+
+/* Entries per block, including the header (block[0].udata1 == next block) */
+#define FIO___QUEUE_TASKS_PER_BLOCK ((4096 / sizeof(fio_queue_task_s) - 1))
+
 /* task queue leak detection */
-FIO_LEAK_COUNTER_DEF(fio_queue)
-FIO_LEAK_COUNTER_DEF(fio_queue_task_rings)
+FIO_LEAK_COUNTER_DEF(fio_queue_tasks)
+
+/* Bounded Allocator */
+FIO_STATIC_SAFE_ALLOC_DEF(fio___queue_task_buffer,
+                          fio_queue_task_s,
+                          FIO___QUEUE_TASKS_PER_BLOCK,
+                          ((FIO_QUEUE_RESERVED_TASK_COUNT +
+                            (FIO___QUEUE_TASKS_PER_BLOCK - 1)) /
+                           FIO___QUEUE_TASKS_PER_BLOCK))
+
+/* Returns a zeroed block: a non-NULL `fn` marks a published task. */
+FIO_IFUNC fio_queue_task_s *fio___queue_task_new(void) {
+  fio_queue_task_s *buf = fio___queue_task_buffer_try();
+  size_t attempts = 32;
+  while (!buf && --attempts) {
+    FIO_THREAD_RESCHEDULE();
+    buf = fio___queue_task_buffer_try();
+  }
+#if FIO_QUEUE_DYNAMIC_ALLOC
+  if (!buf) { /* dynamic allocation? */
+    buf = FIO_MEM_REALLOC_(NULL,
+                           0,
+                           sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK,
+                           0);
+  }
+#endif
+  if (buf) {
+    FIO_MEMSET(buf, 0, sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK);
+    FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_tasks);
+  }
+  return buf;
+}
+FIO_IFUNC void fio___queue_task_free(fio_queue_task_s *buf) {
+  if (!buf)
+    return;
+  if (fio___queue_task_buffer_free(buf)) {
+#if FIO_QUEUE_DYNAMIC_ALLOC /* dynamic allocation ? */
+    FIO_MEM_FREE_(buf, sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK);
+#endif
+  }
+  FIO_LEAK_COUNTER_ON_FREE(fio_queue_tasks);
+}
+
+typedef struct {
+  FIO_LIST_NODE node;
+  fio_queue_s *queue;
+  fio_thread_t thread;
+  fio_thread_mutex_t mutex;
+  fio_thread_cond_t cond;
+  size_t workers;
+  volatile unsigned stop;
+} fio___queue_group_s;
+
 /** Destroys a queue and re-initializes it, after freeing any used resources. */
 SFUNC void fio_queue_destroy(fio_queue_s *q) {
   fio_queue_workers_join(q);
-  FIO___LOCK_LOCK(q->lock);
-  while (q->r) {
-    fio___task_ring_s *tmp = q->r;
-    q->r = q->r->next;
-    if (tmp == &q->mem)
-      continue;
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-    FIO_MEM_FREE_(tmp, sizeof(*tmp));
-  }
-  FIO___LOCK_UNLOCK(q->lock);
-  FIO___LOCK_DESTROY(q->lock);
-  fio_queue_init(q);
-}
-
-/** Creates a new queue object (allocated on the heap). */
-SFUNC fio_queue_s *fio_queue_new(void) {
-  fio_queue_s *q = (fio_queue_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*q), 0);
-  if (!q)
-    return NULL;
-  fio_queue_init(q);
-  FIO_LEAK_COUNTER_ON_ALLOC(fio_queue);
-  return q;
-}
-
-/** Frees a queue object after calling fio_queue_destroy. */
-SFUNC void fio_queue_free(fio_queue_s *q) {
-  fio_queue_destroy(q);
-  if (q) {
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue);
-    FIO_MEM_FREE_(q, sizeof(*q));
+  fio_lock(q->tail.lock);
+  fio_lock(q->head.lock);
+  fio_lock(q->lock);
+  fio_queue_task_s *tail = q->tail.tasks; /* oldest block, links to head */
+  fio_queue_init(q);                      /* unlocks spinlocks */
+  while (tail) {
+    fio_queue_task_s *next = (fio_queue_task_s *)tail[0].udata1;
+    fio___queue_task_free(tail);
+    tail = next;
   }
 }
 
-FIO_IFUNC int fio___task_ring_push(fio___task_ring_s *r,
-                                   fio_queue_task_s task) {
-  if (r->dir && r->r == r->w)
-    return -1;
-  r->buf[r->w] = task;
-  ++(r->w);
-  if (r->w == FIO_QUEUE_TASKS_PER_ALLOC) {
-    r->w = 0;
-    r->dir = ~r->dir;
-  }
-  return 0;
-}
-
-FIO_IFUNC int fio___task_ring_unpop(fio___task_ring_s *r,
-                                    fio_queue_task_s task) {
-  if (r->dir && r->r == r->w)
-    return -1;
-  if (!r->r) {
-    r->r = FIO_QUEUE_TASKS_PER_ALLOC;
-    r->dir = ~r->dir;
-  }
-  --r->r;
-  r->buf[r->r] = task;
-  return 0;
-}
-
-FIO_IFUNC fio_queue_task_s fio___task_ring_pop(fio___task_ring_s *r) {
-  fio_queue_task_s t = {.fn = NULL};
-  if (!r->dir && r->r == r->w) {
-    return t;
-  }
-  t = r->buf[r->r];
-  r->buf[r->r] = (fio_queue_task_s){.fn = NULL};
-  ++r->r;
-  if (r->r == FIO_QUEUE_TASKS_PER_ALLOC) {
-    r->r = 0;
-    r->dir = ~r->dir;
-  }
-  return t;
-}
-
-/* Wakes one idle worker per active worker group. Call with `q->lock` held,
- * after `q->count` was incremented.
- *
- * Lost wakeup protection: a worker increments `sleeping` and then reads
- * `q->count`, both while holding the group mutex, and keeps holding the mutex
- * until `cond_wait` releases it. A pusher increments `q->count` and then reads
- * `sleeping`. All are sequentially consistent atomics, so either the worker
- * sees the task (and doesn't wait) or the pusher sees the sleeper (and signals
- * under the mutex, which it can only acquire once the worker is waiting).
- * Groups without sleepers are skipped, avoiding the mutex on busy queues. */
+/* Wakes one idle worker per group (a no-op for groups without waiters). Call
+ * with `q->lock` held. */
 FIO_SFUNC void fio___queue_workers_signal(fio_queue_s *q) {
   if (!q->consumers.next || FIO_LIST_IS_EMPTY(&q->consumers))
     return;
-  FIO_LIST_EACH(fio___thread_group_s, node, &q->consumers, pos) {
-    size_t sleeping;
-    /* Pair with the worker's admission before its final count check. */
-    fio_atomic_load(sleeping, &pos->sleeping);
-    if (pos->stop || !sleeping)
+  FIO_LIST_EACH(fio___queue_group_s, node, &q->consumers, pos) {
+    if (pos->stop)
       continue;
     fio_thread_mutex_lock(&pos->mutex);
     fio_thread_cond_signal(&pos->cond);
@@ -414,109 +345,97 @@ FIO_SFUNC void fio___queue_workers_signal(fio_queue_s *q) {
 int fio_queue_push___(void); /* sublime text marker */
 /** Pushes a task to the queue. Returns -1 on error. */
 SFUNC int fio_queue_push FIO_NOOP(fio_queue_s *q, fio_queue_task_s task) {
-  if (!task.fn)
+  if (!q || !task.fn)
     return 0;
-  FIO___LOCK_LOCK(q->lock);
-  if (fio___task_ring_push(q->w, task)) {
-    if (q->w != &q->mem && q->mem.next == NULL) {
-      q->w->next = &q->mem;
-      q->mem.w = q->mem.r = q->mem.dir = 0;
-    } else {
-      void *tmp = (fio___task_ring_s *)
-          FIO_MEM_REALLOC_(NULL, 0, sizeof(*q->w->next), 0);
-      if (!tmp)
-        goto no_mem;
-      FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_task_rings);
-      q->w->next = (fio___task_ring_s *)tmp;
-      if (!FIO_MEM_REALLOC_IS_SAFE_) {
-        q->w->next->r = q->w->next->w = q->w->next->dir = 0;
-
-        q->w->next->next = NULL;
-      }
-    }
-    q->w = q->w->next;
-    fio___task_ring_push(q->w, task);
-  }
-  fio_atomic_add(&q->count, 1);
-  fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
-  return 0;
-no_mem:
-  FIO___LOCK_UNLOCK(q->lock);
-  FIO_LOG_ERROR("No memory for Queue %p to increase task ring buffer.",
-                (void *)q);
-  return -1;
-}
-
-int fio_queue_push_urgent___(void); /* IDE marker */
-/** Pushes a task to the head of the queue. Returns -1 on error (no memory). */
-SFUNC int fio_queue_push_urgent FIO_NOOP(fio_queue_s *q,
-                                         fio_queue_task_s task) {
-  if (!task.fn)
-    return 0;
-  FIO___LOCK_LOCK(q->lock);
-  if (fio___task_ring_unpop(q->r, task)) {
-    /* such a shame... but we must allocate a while task block for one task */
-    fio___task_ring_s *tmp =
-        (fio___task_ring_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*q->w->next), 0);
-    if (!tmp)
+  fio_lock(q->head.lock);
+  fio_queue_task_s *b = q->head.tasks;
+  size_t p = q->head.pos + 1;
+  if (!b || p >= FIO___QUEUE_TASKS_PER_BLOCK) {
+    /* rotate: fill the new block, then publish it (link is the release) */
+    fio_queue_task_s *t = fio___queue_task_new();
+    if (!t)
       goto no_mem;
-    FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_task_rings);
-    tmp->next = q->r;
-    q->r = tmp;
-    tmp->w = 1;
-    tmp->dir = tmp->r = 0;
-    tmp->buf[0] = task;
+    t[1] = task;
+    if (b)
+      fio_atomic_store(&b[0].udata1, (void *)t);
+    else /* first block ever: the tail can't be in use */
+      fio_atomic_store(&q->tail.tasks, t);
+    q->head.tasks = t;
+    q->head.pos = 1;
+  } else {
+    b[p].udata1 = task.udata1;
+    b[p].udata2 = task.udata2;
+    fio_atomic_store(&b[p].fn, task.fn);
+    q->head.pos = p;
   }
-  fio_atomic_add(&q->count, 1);
-  fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->head.lock);
+  {
+    size_t sleepers;
+    fio_atomic_load(sleepers, &q->sleepers); /* see worker_task */
+    if (sleepers) {
+      fio_lock(q->lock);
+      fio___queue_workers_signal(q);
+      fio_unlock(q->lock);
+    }
+  }
   return 0;
 no_mem:
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->head.lock);
   FIO_LOG_ERROR("No memory for Queue %p to increase task ring buffer.",
                 (void *)q);
   return -1;
 }
 
 /** Pops a task from the queue (FIFO). Returns a NULL task on error. */
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q) {
+FIO_IFUNC fio_queue_task_s fio___queue_pop(fio_queue_s *q, bool spin) {
   fio_queue_task_s t = {.fn = NULL};
-  fio___task_ring_s *to_free = NULL;
-  fio___task_ring_s *to_free_tst = NULL;
-  if (!fio_queue_count(q))
+  fio_queue_task_s *to_free = NULL;
+  fio_queue_task_s *tail;
+  /* no `fio_queue_is_empty` probe: it reads the producers' cache line. An
+   * unguarded `fn` probe could read a block freed by another consumer. */
+  if (spin)
+    fio_lock(q->tail.lock);
+  else if (fio_trylock(q->tail.lock))
     return t;
-  FIO___LOCK_LOCK(q->lock);
-  if (!q->count)
+  fio_atomic_load(tail, &q->tail.tasks);
+  if (!tail)
     goto finish;
-  if (!(t = fio___task_ring_pop(q->r)).fn) {
-    to_free = q->r;
-    q->r = to_free->next;
-    to_free->next = NULL;
-    t = fio___task_ring_pop(q->r);
+  size_t p = q->tail.pos + 1;
+  if (p >= FIO___QUEUE_TASKS_PER_BLOCK) {
+    /* rotate (if the next block was published) */
+    void *next;
+    fio_atomic_load(next, &tail[0].udata1);
+    if (!next)
+      goto finish;
+    to_free = tail;
+    q->tail.tasks = tail = (fio_queue_task_s *)next;
+    q->tail.pos = 0;
+    p = 1;
   }
-  if (t.fn && !(fio_atomic_sub_fetch(&q->count, 1)) && q->r != &q->mem) {
-    if (to_free && to_free != &q->mem) { // edge case
-      FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-      FIO_MEM_FREE_(to_free, sizeof(*to_free));
-    }
-    to_free = q->r;
-    q->r = q->w = &q->mem;
-    q->mem.w = q->mem.r = q->mem.dir = 0;
+  fio_atomic_load(t.fn, &tail[p].fn);
+  if (t.fn) {
+    t.udata1 = tail[p].udata1;
+    t.udata2 = tail[p].udata2;
+    q->tail.pos = p;
   }
-  to_free_tst = &q->mem;
 finish:
-  FIO___LOCK_UNLOCK(q->lock);
-  if (to_free && to_free != to_free_tst) {
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-    FIO_MEM_FREE_(to_free, sizeof(*to_free));
-  }
+  fio_unlock(q->tail.lock);
+  fio___queue_task_free(to_free);
   return t;
+}
+
+/** Tries to perform a task from the queue. Returns -1 if no task performed. */
+SFUNC int fio_queue_perform_try(fio_queue_s *q) {
+  fio_queue_task_s t = fio___queue_pop(q, 0);
+  if (!t.fn)
+    return -1;
+  t.fn(t.udata1, t.udata2);
+  return 0;
 }
 
 /** Performs a task from the queue. Returns -1 on error (queue empty). */
 SFUNC int fio_queue_perform(fio_queue_s *q) {
-  fio_queue_task_s t = fio_queue_pop(q);
+  fio_queue_task_s t = fio___queue_pop(q, 1);
   if (!t.fn)
     return -1;
   t.fn(t.udata1, t.udata2);
@@ -526,7 +445,7 @@ SFUNC int fio_queue_perform(fio_queue_s *q) {
 /** Performs all tasks in the queue. */
 SFUNC void fio_queue_perform_all(fio_queue_s *q) {
   fio_queue_task_s t;
-  while ((t = fio_queue_pop(q)).fn)
+  while ((t = fio___queue_pop(q, 1)).fn)
     t.fn(t.udata1, t.udata2);
 }
 
@@ -537,23 +456,37 @@ Queue Consumer Threads
 FIO_LEAK_COUNTER_DEF(fio___queue_worker_manager)
 FIO_LEAK_COUNTER_DEF(fio___queue_worker)
 
-FIO_SFUNC void *fio___queue_worker_task(void *g_) {
-  fio___thread_group_s *grp = (fio___thread_group_s *)g_;
+FIO_SFUNC FIO___TSAN_AVOID void *fio___queue_worker_task(void *g_) {
+  fio___queue_group_s *grp = (fio___queue_group_s *)g_;
+  fio_queue_s *q = grp->queue;
   FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker);
   fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_START);
   while (!grp->stop) {
-    fio_queue_perform_all(grp->queue);
+    fio_queue_task_s t = fio___queue_pop(q, 1);
+    if (t.fn) {
+      size_t sleepers; /* wake chaining: more work, more workers */
+      fio_atomic_load(sleepers, &q->sleepers);
+      if (sleepers && !fio_queue_is_empty(q))
+        fio_queue_workers_wake(q);
+      t.fn(t.udata1, t.udata2);
+      fio_queue_perform_all(q);
+    }
+    /* idle: spin re-testing before sleeping */
+    for (size_t i = 0; i < 32 && fio_queue_is_empty(q); ++i)
+      FIO_THREAD_YIELD();
+    if (!fio_queue_is_empty(q))
+      continue;
     fio_thread_mutex_lock(&grp->mutex);
-    /* announce, then re-check - see `fio___queue_workers_signal` */
-    fio_atomic_add(&grp->sleeping, 1);
-    uint32_t count;
-    /* Order this check with the pusher's count/sleeper handshake. */
-    fio_atomic_load(count, &grp->queue->count);
-    if (!grp->stop && !count)
+    /* Lost wakeup protection: count this sleeper (atomic RMW), then probe. A
+     * pusher publishes, unlocks the head (atomic RMW), then reads `sleepers`.
+     * Either the probe sees the push, or the pusher sees a non-zero count and
+     * signals under the group mutex (held until we wait). Pushes never clear
+     * the count, so a busy worker can't consume an idle worker's request. */
+    fio_atomic_add(&q->sleepers, 1);
+    if (!grp->stop && fio_queue_is_empty(q))
       fio_thread_cond_wait(&grp->cond, &grp->mutex);
-    fio_atomic_sub(&grp->sleeping, 1);
+    fio_atomic_sub(&q->sleepers, 1);
     fio_thread_mutex_unlock(&grp->mutex);
-    fio_queue_perform_all(grp->queue);
   }
   fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_END);
   FIO_LEAK_COUNTER_ON_FREE(fio___queue_worker);
@@ -563,7 +496,7 @@ FIO_SFUNC void *fio___queue_worker_manager(void *g_) {
   fio_thread_t threads_buf[256] = {0};
   const fio_thread_t not_a_thread = {0};
   FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker_manager);
-  fio___thread_group_s grp = *(fio___thread_group_s *)g_;
+  fio___queue_group_s grp = *(fio___queue_group_s *)g_;
   grp.thread = fio_thread_current();
   FIO_LIST_PUSH(&grp.queue->consumers, &grp.node);
   grp.stop = 0;
@@ -571,14 +504,16 @@ FIO_SFUNC void *fio___queue_worker_manager(void *g_) {
   fio_thread_mutex_init(&grp.mutex);
   fio_thread_cond_init(&grp.cond);
   for (size_t i = 0; i < grp.workers; ++i) {
-    if (fio_thread_create(threads + i, fio___queue_worker_task, (void *)&grp)) {
+    if (fio_thread_create(threads + i,
+                          fio___queue_worker_task,
+                          (void *)&grp)) {
       FIO_LOG_ERROR("(%d) Failed to spawn thread", fio_getpid());
       threads[i] = not_a_thread;
       --grp.workers;
       --i;
     }
   }
-  fio_atomic_and(&((fio___thread_group_s *)g_)->stop, 0);
+  fio_atomic_and(&((fio___queue_group_s *)g_)->stop, 0);
   /* from this point on, g_ is invalid! */
   for (size_t i = 0; i < grp.workers; ++i) {
     if (!FIO_MEMCMP(threads + i, &not_a_thread, sizeof(not_a_thread)))
@@ -586,17 +521,18 @@ FIO_SFUNC void *fio___queue_worker_manager(void *g_) {
     fio_thread_join(threads + i);
   }
   fio_queue_perform_all(grp.queue);
-  FIO___LOCK_LOCK(grp.queue->lock);
+
+  fio_lock(grp.queue->lock);
   FIO_LIST_REMOVE(&grp.node);
   if (!(grp.stop & 2)) {
-    FIO___LOCK_UNLOCK(grp.queue->lock);
+    fio_unlock(grp.queue->lock);
     fio_thread_cond_destroy(&grp.cond);
     fio_thread_mutex_destroy(&grp.mutex);
     fio_thread_detach(&grp.thread);
   } else {
     fio_atomic_or(&grp.stop, 1);
     fio_atomic_and(&grp.stop, 1);
-    FIO___LOCK_UNLOCK(grp.queue->lock);
+    fio_unlock(grp.queue->lock);
     unsigned stop;
     do {
       /* The joiner releases this stack frame by clearing the handshake. */
@@ -621,13 +557,13 @@ SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t workers) {
   }
   if (!workers)
     return 0;
-  FIO___LOCK_LOCK(q->lock);
+  fio_lock(q->lock);
   if (!q->consumers.next || !q->consumers.prev) {
     q->consumers = FIO_LIST_INIT(q->consumers);
   }
-  fio___thread_group_s grp = {.queue = q, .workers = workers, .stop = 1};
+  fio___queue_group_s grp = {.queue = q, .workers = workers, .stop = 1};
   if (fio_thread_create(&grp.thread, fio___queue_worker_manager, &grp)) {
-    FIO___LOCK_UNLOCK(q->lock);
+    fio_unlock(q->lock);
     return -1;
   }
   unsigned stop;
@@ -638,33 +574,35 @@ SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t workers) {
       break;
     FIO_THREAD_RESCHEDULE();
   }
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->lock);
   return 0;
 }
 
-SFUNC size_t fio_queue_workers_stop(fio_queue_s *q) {
+SFUNC FIO___TSAN_AVOID size_t fio_queue_workers_stop(fio_queue_s *q) {
   if (!q)
     return 0;
   size_t count = 0;
-  FIO___LOCK_LOCK(q->lock); /* consumers list is only read under the lock */
-  FIO_LIST_EACH(fio___thread_group_s, node, &q->consumers, pos) {
-    pos->stop |= 1;
-    fio_thread_mutex_lock(&pos->mutex);
-    fio_thread_cond_broadcast(&pos->cond);
-    fio_thread_mutex_unlock(&pos->mutex);
-    ++count;
+  fio_lock(q->lock);
+  if (q->consumers.next) {
+    FIO_LIST_EACH(fio___queue_group_s, node, &q->consumers, pos) {
+      pos->stop |= 1;
+      fio_thread_mutex_lock(&pos->mutex);
+      fio_thread_cond_broadcast(&pos->cond);
+      fio_thread_mutex_unlock(&pos->mutex);
+      ++count;
+    }
   }
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->lock);
   return count;
 }
 
-/** Signals all worker threads to go back to work (new tasks added). */
+/** Wakes a worker per group (woken workers wake others while tasks remain). */
 SFUNC void fio_queue_workers_wake(fio_queue_s *q) {
   if (!q)
     return;
-  FIO___LOCK_LOCK(q->lock); /* consumers list is only read under the lock */
+  fio_lock(q->lock);
   fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->lock);
 }
 
 /** Signals all worker threads to stop, waiting for them to complete. */
@@ -672,12 +610,12 @@ SFUNC void fio_queue_workers_join(fio_queue_s *q) {
   if (!q)
     return;
   uint8_t had_workers = !!fio_queue_workers_stop(q);
-  FIO___LOCK_LOCK(q->lock);
+  fio_lock(q->lock);
   while (q->consumers.next && q->consumers.next != &q->consumers) {
-    fio___thread_group_s *pos =
-        FIO_PTR_FROM_FIELD(fio___thread_group_s, node, q->consumers.next);
+    fio___queue_group_s *pos =
+        FIO_PTR_FROM_FIELD(fio___queue_group_s, node, q->consumers.next);
     fio_atomic_or(&pos->stop, 3);
-    FIO___LOCK_UNLOCK(q->lock);
+    fio_unlock(q->lock);
     had_workers = 1;
     unsigned stop;
     do {
@@ -691,9 +629,9 @@ SFUNC void fio_queue_workers_join(fio_queue_s *q) {
     fio_thread_t thr = pos->thread;
     fio_atomic_and(&pos->stop, 0); /* releases manager: pos is invalid now */
     fio_thread_join(&thr);
-    FIO___LOCK_LOCK(q->lock);
+    fio_lock(q->lock);
   }
-  FIO___LOCK_UNLOCK(q->lock);
+  fio_unlock(q->lock);
   if (had_workers) /* a queue with worker threads is emptied on `join` */
     fio_queue_perform_all(q);
 }

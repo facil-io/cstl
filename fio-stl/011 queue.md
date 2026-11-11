@@ -5,20 +5,29 @@
 #include "fio-stl.h"
 ```
 
-A thread-safe task queue built from linked ring buffers, plus a timer queue that moves due events into a task queue. Worker threads can be attached to drain the queue in the background.
+A thread-safe MPMC task queue built from linked task blocks, plus a timer queue that moves due events into a task queue. Worker threads can be attached to drain the queue in the background.
 
 ---
 
 ## Configuration
 
-#### `FIO_QUEUE_TASKS_PER_ALLOC`
+#### `FIO_QUEUE_RESERVED_TASK_COUNT`
 
 ```c
-#define FIO_QUEUE_TASKS_PER_ALLOC 168 /* 338 on 32-bit */
+#define FIO_QUEUE_RESERVED_TASK_COUNT 524288
 ```
 
-Tasks per ring-buffer chunk. The default sizes each heap-allocated chunk to fit a 4 KiB page (4048 bytes on 64-bit, 4068 on 32-bit systems). `fio_queue_s` embeds one chunk plus its own fields, so it is somewhat larger than a page. Must not exceed 65535.
+The number of tasks reserved in a static, process-wide pool of task blocks (shared by all queues). Each block fits a 4 KiB page.
 
+Blocks are allocated lazily: a queue owns no block until its first push. When a queue drains, it keeps its last block for reuse; `fio_queue_destroy` frees it.
+
+#### `FIO_QUEUE_DYNAMIC_ALLOC`
+
+```c
+#define FIO_QUEUE_DYNAMIC_ALLOC 1
+```
+
+If true, a push that finds the static pool exhausted (after a few retries) allocates the block from the heap (`FIO_MEM_REALLOC_`). If false, such a push fails (returns `-1`).
 ---
 
 ## Task Queue Types
@@ -39,16 +48,19 @@ A single task. `fn` receives both `udata` pointers. Tasks with `fn == NULL` are 
 
 ```c
 typedef struct {
-  fio___task_ring_s *r;
-  fio___task_ring_s *w;
-  uint32_t count;
-  FIO___LOCK_TYPE lock;
+  struct {
+    fio_lock_i lock[/* a cache line */];
+    fio_queue_task_s *volatile tasks; /* NULL until the first push */
+    volatile size_t pos;
+    char padding___[/* to the next cache line */];
+  } head, tail;
+  fio_lock_i lock[/* a cache line */]; /* consumers (workers) list lock */
   FIO_LIST_NODE consumers;
-  fio___task_ring_s mem;
+  volatile size_t sleepers;
 } fio_queue_s;
 ```
 
-Queue object. Treat as opaque. Allocate on the stack or with `fio_queue_new`.
+Queue object. Treat as opaque. Allocate it statically, on the stack, or embed it in another object. Producers (`head`) and consumers (`tail`) use separate locks on separate cache lines, so pushing and popping don't contend. The struct isn't aligned, so it doesn't need an aligned allocator.
 
 ---
 
@@ -60,7 +72,7 @@ Queue object. Treat as opaque. Allocate on the stack or with `fio_queue_new`.
 #define FIO_QUEUE_STATIC_INIT(queue) /* ... */
 ```
 
-Static initializer for a global queue. Prefer `fio_queue_init` at runtime when possible — it initializes only the bytes that matter.
+Static initializer for a global queue. It allocates nothing: the first push allocates a task block.
 
 #### `fio_queue_init`
 
@@ -68,7 +80,7 @@ Static initializer for a global queue. Prefer `fio_queue_init` at runtime when p
 FIO_IFUNC void fio_queue_init(fio_queue_s *q);
 ```
 
-Initializes `q` in place.
+Initializes `q` in place. Allocates nothing. Don't call it on a queue that holds blocks (use `fio_queue_destroy`), or the blocks leak.
 
 #### `fio_queue_destroy`
 
@@ -76,23 +88,7 @@ Initializes `q` in place.
 SFUNC void fio_queue_destroy(fio_queue_s *q);
 ```
 
-Frees ring buffers, stops and joins workers, and re-initializes `q`. Pending tasks are performed only if the queue has workers (see `fio_queue_workers_join`); otherwise they are discarded without being performed. After destruction the queue may be reused, but on some platforms the lock may need explicit re-initialization.
-
-#### `fio_queue_new`
-
-```c
-SFUNC fio_queue_s *fio_queue_new(void);
-```
-
-Allocates and initializes a queue on the heap.
-
-#### `fio_queue_free`
-
-```c
-SFUNC void fio_queue_free(fio_queue_s *q);
-```
-
-Destroys `q` and frees the queue object itself.
+Stops and joins workers, frees all task blocks, and re-initializes `q`. Pending tasks are performed only if the queue has workers (see `fio_queue_workers_join`); otherwise they are discarded without being performed. After destruction the queue may be reused.
 
 #### `fio_queue_push`
 
@@ -110,26 +106,6 @@ Pushes a task to the tail of the queue. The macro accepts named arguments.
 fio_queue_push(&q, .fn = my_task, .udata1 = arg);
 ```
 
-#### `fio_queue_push_urgent`
-
-```c
-SFUNC int fio_queue_push_urgent(fio_queue_s *q, fio_queue_task_s task);
-#define fio_queue_push_urgent(q, ...) \
-  fio_queue_push_urgent((q), (fio_queue_task_s){__VA_ARGS__})
-```
-
-Pushes a task to the head of the queue (LIFO).
-
-**Returns:** `0` on success, `-1` on memory error.
-
-#### `fio_queue_pop`
-
-```c
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q);
-```
-
-Removes and returns the next task (FIFO). The returned task has `fn == NULL` if the queue was empty.
-
 #### `fio_queue_perform`
 
 ```c
@@ -137,6 +113,14 @@ SFUNC int fio_queue_perform(fio_queue_s *q);
 ```
 
 Pops and performs one task. Returns `-1` if the queue was empty.
+
+#### `fio_queue_perform_try`
+
+```c
+SFUNC int fio_queue_perform_try(fio_queue_s *q);
+```
+
+Like `fio_queue_perform`, but doesn't wait for the consumer lock: returns `-1` if the queue was empty or another thread was popping a task.
 
 #### `fio_queue_perform_all`
 
@@ -146,13 +130,13 @@ SFUNC void fio_queue_perform_all(fio_queue_s *q);
 
 Performs every task currently in the queue.
 
-#### `fio_queue_count`
+#### `fio_queue_is_empty`
 
 ```c
-FIO_IFUNC uint32_t fio_queue_count(fio_queue_s *q);
+FIO_IFUNC bool fio_queue_is_empty(fio_queue_s *q);
 ```
 
-Returns the number of pending tasks.
+Returns `true` if the queue appears empty. This is an unguarded probe: under concurrency the result may be stale by the time it returns.
 
 ---
 
@@ -164,7 +148,7 @@ Returns the number of pending tasks.
 SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
 ```
 
-Spawns `count` consumer threads that automatically perform tasks as they arrive. Threads sleep on a condition variable when idle.
+Spawns `count` consumer threads that automatically perform tasks as they arrive. Idle threads spin briefly, then sleep on a condition variable. A push wakes a sleeping worker; a woken worker that finds more tasks wakes another.
 
 **Returns:** `0` on success, `-1` on thread creation failure.
 
@@ -196,7 +180,7 @@ If the queue had workers, any pending tasks are performed before the function re
 SFUNC void fio_queue_workers_wake(fio_queue_s *q);
 ```
 
-Wakes all workers to check for new tasks. Called automatically on push.
+Wakes a worker per worker group (woken workers wake others while tasks remain). Pushes wake sleeping workers automatically.
 
 ---
 
@@ -205,13 +189,10 @@ Wakes all workers to check for new tasks. Called automatically on push.
 #### `fio_timer_queue_s`
 
 ```c
-typedef struct {
-  fio___timer_event_s *next;
-  FIO___LOCK_TYPE lock;
-} fio_timer_queue_s;
+typedef struct { /* internal */ } fio_timer_queue_s;
 ```
 
-Opaque timer queue.
+Opaque timer queue. Initialize with `FIO_TIMER_QUEUE_INIT`.
 
 #### `FIO_TIMER_QUEUE_INIT`
 

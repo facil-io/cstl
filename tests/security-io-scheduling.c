@@ -23,7 +23,7 @@ static int failures;
     }                                                                          \
   } while (0)
 
-static void drain(void) { fio_queue_perform_all(&FIO___IO.queue); }
+static void drain(void) { fio___io_queue_perform_all(); }
 
 /* ****************************************************************************
 Counting protocols
@@ -137,7 +137,9 @@ int main(void) {
   test_normal_order();
   test_null_set_zombie();
   drain();
-  CHECK(!fio_queue_count(&FIO___IO.queue), "tasks left in the IO queue");
+  CHECK(fio_queue_is_empty(&FIO___IO.queue) &&
+            fio_queue_is_empty(&FIO___IO.urgent),
+        "tasks left in the IO queues");
   if (failures) {
     fprintf(stderr, "FAILED: %d check(s)\n", failures);
     return 1;

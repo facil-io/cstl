@@ -245,7 +245,7 @@ static void test_timer_on_finish(void *a, void *b) {
 }
 static void test_exit_leaks(void *ignr) { /* AFTER_EXIT: after the drain */
   char c = (FIO_LEAK_COUNTER_COUNT(fio___io) ||
-            FIO_LEAK_COUNTER_COUNT(fio_queue_task_rings))
+            FIO_LEAK_COUNTER_COUNT(fio_queue_tasks))
                ? 'L'
                : 'K';
   test_exit_task((void *)(uintptr_t)c, NULL);
@@ -300,19 +300,12 @@ static void test_gate_task(void *a, void *b) {
     FIO_THREAD_RESCHEDULE();
   (void)a, (void)b;
 }
-#if FIO_USE_THREAD_MUTEX /* the queue lock type (see FIO___LOCK_TYPE) */
-#define TEST_QUEUE_LOCK(l)   fio_thread_mutex_lock(&(l))
-#define TEST_QUEUE_UNLOCK(l) fio_thread_mutex_unlock(&(l))
-#else
-#define TEST_QUEUE_LOCK(l)   fio_lock(&(l))
-#define TEST_QUEUE_UNLOCK(l) fio_unlock(&(l))
-#endif
 static void *test_lock_holder(void *ignr) {
-  TEST_QUEUE_LOCK(ASYNC.queue.lock);
+  fio_lock(ASYNC.queue.lock);
   fio_atomic_exchange(&test_lock_held, 1);
   while (fio_atomic_add(&test_lock_held, 0) == 1)
     FIO_THREAD_RESCHEDULE();
-  TEST_QUEUE_UNLOCK(ASYNC.queue.lock);
+  fio_unlock(ASYNC.queue.lock);
   return ignr;
 }
 
@@ -322,7 +315,7 @@ static void test_fork_child_async_state(void) {
   FIO_ASSERT(!test_async_idle(), "async workers should be running");
   for (size_t i = 0; i < 2; ++i) /* occupy both workers */
     FIO_ASSERT(!fio_io_async(&ASYNC, test_gate_task), "push failed");
-  while (fio_queue_count(&ASYNC.queue))
+  while (!fio_queue_is_empty(&ASYNC.queue))
     FIO_THREAD_RESCHEDULE();
   /* pending at fork: inherited by the child */
   FIO_ASSERT(!fio_io_async(&ASYNC, test_exit_task, (void *)(uintptr_t)'T'),

@@ -82,15 +82,24 @@ The allocator is only "good enough" thread-safe. The atomic position counter pro
 #define FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation, max_concurrent_allocations)
 ```
 
-A contention-safe variant of `FIO_STATIC_ALLOC_DEF` for short-lived scratch slots with an explicit checkout lifecycle. Where the round-robin variant silently reuses a slot once more than `max_concurrent_allocations` are outstanding (corrupting the in-flight user), this allocator returns `NULL` when every slot is busy, letting callers fall back gracefully.
+Defines a static pool of reusable scratch slots with explicit checkout and release.
 
-The busy map is kept apart from the slot buffer. The map is a bitmap (one bit per slot). Slots hold only `type_T` data (naturally aligned for `type_T`; cache-line aligned where `FIO_ALIGN` is supported). Checkout scans the bitmap a word at a time from the first slot (one read per `sizeof(size_t) * 8` slots), so heavily occupied pools scan cheaply and lightly loaded pools keep reusing the same cache-warm slots. `units_per_allocation` and `max_concurrent_allocations` must be > 0 (enforced at compile time).
+Unlike `FIO_STATIC_ALLOC_DEF`, a slot stays yours until you release it. When every slot is in use, checkout returns `NULL` instead of handing out a slot that is still in use.
+
+- `name` — prefix for the generated function names.
+- `type_T` — the element type of each slot.
+- `units_per_allocation` — number of `type_T` elements in each slot.
+- `max_concurrent_allocations` — number of slots in the pool.
+
+Both counts must be greater than 0 (checked at compile time).
 
 ### Generated API
 
-- **`type_T *name##_try(void)`** — checks out a slot and returns a pointer to its data block, or `NULL` when all slots are busy.
-- **`void name##_free(type_T *ptr)`** — releases a slot returned by `name##_try` (clears its busy flag). `NULL` and pointers not returned by `name##_try` are ignored.
-- **`size_t name##_size(void)`** — logical arena capacity in `type_T` units.
+The macro produces three `static` functions:
+
+- **`type_T *name##_try(void)`** — checks out a slot and returns it, or `NULL` if all slots are in use. The slot is not cleared and may hold data from an earlier use.
+- **`void name##_free(type_T *ptr)`** — returns a slot from `name##_try` to the pool. `NULL` and other pointers are ignored.
+- **`size_t name##_size(void)`** — returns the pool's capacity in `type_T` units (`max_concurrent_allocations * units_per_allocation`).
 
 ### Example
 
@@ -100,7 +109,7 @@ FIO_STATIC_SAFE_ALLOC_DEF(my_scratch, uint8_t, 4096, 16);
 size_t work(const void *in, size_t len) {
   uint8_t *slot = my_scratch_try();
   if (!slot)
-    return 0; /* contention: caller falls back (e.g. uncompressed) */
+    return 0; /* all slots in use: fall back (e.g. skip compression) */
   size_t r = do_work(slot, in, len);
   my_scratch_free(slot);
   return r;
@@ -109,4 +118,51 @@ size_t work(const void *in, size_t len) {
 
 ### Thread Safety
 
-Slot checkout uses an atomic busy byte per slot with an atomic round-robin start hint; a checked-out slot is exclusively owned until `name##_free`. The busy-byte protocol is exact (no safety window) — the only failure mode is `NULL` under contention, which callers must handle.
+All functions can be called from any thread. Each checked-out slot belongs to one caller until `name##_free`. Callers must handle `NULL` when many threads use the pool at once.
+
+## `FIO_STATIC_PAGE_ALLOC_DEF`
+
+```c
+#define FIO_STATIC_PAGE_ALLOC_DEF(extern, name, page_log, total_bytes)
+#define FIO_STATIC_PAGE_ALLOC_DEC(extern, name, page_log, total_bytes)
+```
+
+Defines a page allocator backed by a fixed, static memory arena. Use it when memory must come from a preallocated pool instead of the system.
+
+`FIO_STATIC_PAGE_ALLOC_DEF` defines the functions. Use it once per arena. `FIO_STATIC_PAGE_ALLOC_DEC` only declares them, for use in other translation units.
+
+- `extern` — linkage prefix for the generated functions, e.g. `FIO_SFUNC` or `static`. Leave it empty for external linkage.
+- `name` — prefix for the generated function names.
+- `page_log` — page size as a power of two (`12` means 4 KiB pages).
+- `total_bytes` — arena size, a compile-time constant. Must be at least four pages: allocations need at least page alignment, and fail when their alignment exceeds a quarter of the arena.
+
+Every allocation is rounded up to whole pages and is at least page-aligned. A single allocation may use at most half the arena.
+
+### Generated API
+
+The macro produces four functions, each prefixed with `extern`:
+
+- **`void *name##_alloc(size_t bytes, size_t aligned)`** — allocates zeroed memory. `aligned` is a power-of-two byte alignment, up to a quarter of the arena; 0 means page alignment. Returns `NULL` if `bytes` is 0 or on failure. On failure, `errno` is `ENOMEM` (no room) or `EINVAL` (alignment too large).
+- **`void *name##_realloc(void *old, size_t old_bytes, size_t new_bytes, size_t aligned_hint)`** — resizes memory from `name##_alloc`, keeping existing data up to the smaller length. New pages are zeroed. `NULL` `old` allocates; zero `new_bytes` frees `old` and returns `NULL`. `aligned_hint` applies only if the memory has to move. Returns the resized memory, which may have moved. On failure, returns `NULL` and `old` remains valid and unchanged.
+- **`int name##_free(void *mem, size_t bytes)`** — frees memory from `name##_alloc` or `name##_realloc`. `NULL` is ignored. Returns 0 on success, or -1 on error (`EINVAL` for memory outside the arena, `EBADF` for memory that was already free).
+- **`void name##_on_fork(void *ignored)`** — resets the allocator's lock. Call it in the child process after `fork`.
+
+`old_bytes` and `bytes` must be the length used when the memory was allocated (or last resized). A wrong length or a double free may corrupt other allocations.
+
+### Example
+
+```c
+FIO_STATIC_PAGE_ALLOC_DEF(FIO_SFUNC, my_pages, 12, (size_t)1 << 20)
+
+void work(void) {
+  uint8_t *buf = my_pages_alloc(10000, 0); /* three zeroed 4 KiB pages */
+  if (!buf)
+    return;
+  /* ... */
+  my_pages_free(buf, 10000);
+}
+```
+
+### Thread Safety
+
+Different allocations can be used from different threads. Calls that use the same allocation must be synchronized by the caller.

@@ -51,7 +51,7 @@ static unsigned listener_port(fio_http_listener_s *l) {
   return (unsigned)ntohs(ss.sin_port);
 }
 
-static void drain(void) { fio_queue_perform_all(fio_io_queue()); }
+static void drain(void) { fio___io_queue_perform_all(); }
 
 /** Connects `url`, returning `h` with an extra (test) reference. */
 static fio_http_s *hold_connect(const char *url,

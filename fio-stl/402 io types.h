@@ -350,10 +350,12 @@ typedef struct {
 } fio___io_pid_s;
 
 static struct FIO___IO_S {
+  FIO_ALIGN(64) fio_queue_s queue;
+  /* internal: performed before each `queue` task (touch, worker spawning) */
+  FIO_ALIGN(64) fio_queue_s urgent;
   fio_poll_s poll;
   int64_t tick;
   int64_t time_ms;
-  fio_queue_s queue;
   uint32_t flags;
   uint16_t workers;
   uint8_t is_worker;
@@ -405,6 +407,21 @@ FIO_IFUNC void fio___io_assert_io_thread(void) {
 #else
 #define FIO___IO_ASSERT_IO_THREAD() ((void)0)
 #endif
+
+/* Performs the urgent queue before each regular task, until both are empty.
+ */
+FIO_SFUNC void fio___io_queue_perform_all(void) {
+  do {
+    if (!fio_queue_is_empty(&FIO___IO.urgent))
+      fio_queue_perform_all(&FIO___IO.urgent);
+  } while (!fio_queue_perform(&FIO___IO.queue));
+}
+
+/* Returns true if both reactor queues appear empty. */
+FIO_IFUNC bool fio___io_queue_is_empty(void) {
+  return fio_queue_is_empty(&FIO___IO.urgent) &&
+         fio_queue_is_empty(&FIO___IO.queue);
+}
 
 FIO_IFUNC void fio___io_defer_no_wakeup(void (*task)(void *, void *),
                                         void *udata1,
@@ -822,8 +839,10 @@ FIO_DEF_GETSET_FUNC(IFUNC, fio_io, fio_io_s, void *, udata, FIO_NOOP_FN)
 /* Get/Set the IO's `tls` context pointer */
 FIO_DEF_GETSET_FUNC(IFUNC, fio_io, fio_io_s, void *, tls, FIO_NOOP_FN)
 
-/** Returns the socket file descriptor (fd) associated with the IO. */
-IFUNC fio_socket_i fio_io_fd(fio_io_s *io) { return io->fd; }
+/** Returns the IO's socket fd, or FIO_SOCKET_INVALID if IO is NULL. */
+IFUNC fio_socket_i fio_io_fd(fio_io_s *io) {
+  return io ? io->fd : FIO_SOCKET_INVALID;
+}
 
 /** Returns the next peer information item for the connection. */
 IFUNC int fio_io_peer_info_next(fio_io_s *io, fio_x509_cert_s *dest) {
@@ -845,10 +864,7 @@ FIO_SFUNC void fio___io_touch(void *io_, void *ignr_) {
 /* Resets a socket's timeout counter. */
 SFUNC void fio_io_touch(fio_io_s *io) {
   if (!(fio_atomic_or(&io->flags, FIO___IO_FLAG_TOUCH) & FIO___IO_FLAG_TOUCH))
-    fio_queue_push_urgent(&FIO___IO.queue,
-                          fio___io_touch,
-                          fio___io_dup2(io),
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_touch, fio___io_dup2(io), NULL);
 }
 
 /**
@@ -2231,13 +2247,13 @@ Managing data after a fork / at exit
 FIO_SFUNC void fio___io_drain_all(void) {
   uint32_t pending;
   do {
-    fio_queue_perform_all(&FIO___IO.queue);
+    fio___io_queue_perform_all();
     FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
       fio_queue_perform_all(&a->queue);
     }
-    pending = fio_queue_count(&FIO___IO.queue);
+    pending = !fio___io_queue_is_empty();
     FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
-      pending |= fio_queue_count(&a->queue);
+      pending |= !fio_queue_is_empty(&a->queue);
     }
   } while (pending);
 }
@@ -2248,7 +2264,7 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
   FIO___IO.io_thread = 0; /* forked child has a new reactor thread */
   fio___io_last_tick_update(NULL, NULL);
   FIO___IO.lock = FIO___LOCK_INIT; /* better leak the lock, avoid UB */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO_LIST_EACH(fio_io_protocol_s,
                 reserved.protocols,
                 &FIO___IO.protocols,
@@ -2257,7 +2273,8 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
       fio_io_close_now(io);
     }
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
+  fio_queue_destroy(&FIO___IO.urgent);
   fio_queue_destroy(&FIO___IO.queue);
   FIO___IO.pids = FIO_LIST_INIT(FIO___IO.pids);
 }
@@ -2269,14 +2286,21 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
  * state (no consumers; routed to the IO queue). Pending inherited async tasks
  * are kept: they run on the child's reactor start (`fio___io_async_start`) or
  * by the drain at exit. Idempotent while single threaded. */
+FIO_SFUNC void fio___io_queue_reset_in_child(fio_queue_s *q) {
+  fio_unlock(q->head.lock);
+  fio_unlock(q->tail.lock);
+  fio_unlock(q->lock);
+}
+
 FIO_SFUNC void fio___io_reset_in_child(void) {
   FIO___IO.lock = FIO___LOCK_INIT;
-  FIO___IO.queue.lock = FIO___LOCK_INIT;
+  fio___io_queue_reset_in_child(&FIO___IO.queue);
+  fio___io_queue_reset_in_child(&FIO___IO.urgent);
   FIO___IO.timer.lock = FIO___LOCK_INIT;
   FIO___IO.env.lock = (fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT;
   FIO___IO_FLAG_UNSET(&FIO___IO, FIO___IO_FLAG_ASYNC);
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
-    a->queue.lock = FIO___LOCK_INIT;
+    fio___io_queue_reset_in_child(&a->queue);
     a->queue.consumers = FIO_LIST_INIT(a->queue.consumers);
     a->timers.lock = FIO___LOCK_INIT;
     a->q = &FIO___IO.queue;
@@ -2306,7 +2330,7 @@ FIO_SFUNC void fio___io_cleanup_at_exit(void *ignr_) {
   fio___io_after_fork(ignr_);
   fio_poll_destroy(&FIO___IO.poll);
   fio___io_last_tick_update(NULL, NULL);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_timer_destroy(&FIO___IO.timer);
   /* final teardown: every pending task runs (none is dropped). Callbacks may
    * push more tasks to any queue, so each step drains until all are empty. */
@@ -2326,6 +2350,8 @@ FIO_SFUNC void fio___io_cleanup_at_exit(void *ignr_) {
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
     fio_queue_destroy(&a->queue);
   }
+  fio_queue_destroy(&FIO___IO.urgent);
+  fio_queue_destroy(&FIO___IO.queue); /* re-used since `after_fork` above */
 }
 
 /* *****************************************************************************
@@ -2333,6 +2359,7 @@ Initializing IO Reactor State
 ***************************************************************************** */
 FIO_CONSTRUCTOR(fio___io) {
   fio_queue_init(&FIO___IO.queue);
+  fio_queue_init(&FIO___IO.urgent);
   FIO___IO.protocols = FIO_LIST_INIT(FIO___IO.protocols);
   fio___io_last_tick_update(NULL, NULL);
   FIO___IO.root_pid = FIO___IO.pid = fio_thread_getpid();

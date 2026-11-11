@@ -333,6 +333,11 @@ ifneq ($(findstring ai-tmp,$(MAKECMDGOALS)),)
 $(eval $(call DEFINE_FOLDER,ai-tmp))
 endif
 
+# Unfinished IO2 is opt-in only: never scan or run it in production suites.
+ifneq ($(findstring experimental/io2,$(MAKECMDGOALS)),)
+$(eval $(call DEFINE_FOLDER,experimental/io2/tests))
+endif
+
 # the folder rule only sees single-file units; add the split build to `tests`
 $(TEST_DIR): $(EXTERN_SPLIT_DIR)
 

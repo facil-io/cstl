@@ -6,9 +6,35 @@ key loading (PKCS#8, PKCS#1, SEC1, P-256 and P-384, incl. compressed embedded
 public keys and curve / length mismatches). Uses embedded RSA certificate and
 private-key PEM fixtures as inputs, and uses OpenSSL as a library to
 cross-check parsed key material. Also includes edge cases for malformed PEM
-and unsupported labels.
+and unsupported labels. ML-DSA-44 PKCS#8 keys (RFC 9881): rejected here (the
+build without FIO_MLDSA); pem-mldsa.c runs the same file with FIO_MLDSA:
+OpenSSL fixtures in all three formats, built keys, malformed / inconsistent
+keys, pool contention and cleanup.
 ***************************************************************************** */
+#ifdef FIO_MLDSA
+#define FIO_THREADS
+#endif
 #include "test-helpers.h"
+
+/* Allocator hook (the modules below): while `pem_test_watch` is set, counts
+ * the frees and the freed blocks holding any non-zero byte. */
+static int pem_test_watch;
+static size_t pem_test_frees, pem_test_dirty_frees;
+FIO_SFUNC void pem_test_free(void *ptr, size_t size) {
+  if (ptr && pem_test_watch) {
+    uint8_t any = 0;
+    for (size_t i = 0; i < size; ++i)
+      any |= ((uint8_t *)ptr)[i];
+    ++pem_test_frees;
+    pem_test_dirty_frees += !!any;
+  }
+  free(ptr);
+}
+#undef FIO_MEM_REALLOC
+#undef FIO_MEM_FREE
+#define FIO_MEM_REALLOC(ptr, old_size, new_size, copy_len)                     \
+  realloc((ptr), (new_size))
+#define FIO_MEM_FREE(ptr, size) pem_test_free((ptr), (size))
 
 #define FIO_TIME
 #define FIO_SHA2
@@ -24,6 +50,7 @@ and unsupported labels.
 #include FIO_INCLUDE_FILE
 
 #include "ec-compressed-fixtures.h"
+#include "mldsa-fixtures.h"
 
 #if HAVE_OPENSSL
 #include <openssl/bio.h>
@@ -1228,6 +1255,604 @@ FIO_SFUNC void FIO_NAME_TEST(stl, pem_roundtrip_sign_verify)(void) {
 #endif /* HAVE_OPENSSL */
 
 /* *****************************************************************************
+fio_pem_parse_private_key argument checks: a non-NULL key is zeroed before
+the PEM input is validated.
+***************************************************************************** */
+FIO_SFUNC void FIO_NAME_TEST(stl, pem_private_key_args)(void) {
+  static fio_pem_private_key_s d;
+  static const struct {
+    const char *pem;
+    size_t len;
+  } t[] = {{NULL, 0},
+           {NULL, sizeof(fio___pem_test_ed25519_pkcs8) - 1},
+           {fio___pem_test_ed25519_pkcs8, 0}};
+  FIO_ASSERT(fio_pem_parse_private_key(NULL,
+                                       fio___pem_test_ed25519_pkcs8,
+                                       sizeof(fio___pem_test_ed25519_pkcs8) -
+                                           1) == -1,
+             "NULL key should fail");
+  for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); ++i) {
+    FIO_MEMSET(&d, 0xA5, sizeof(d));
+    FIO_ASSERT(fio_pem_parse_private_key(&d, t[i].pem, t[i].len) == -1,
+               "NULL / empty PEM input %zu should fail",
+               i);
+    for (size_t j = 0; j < sizeof(d); ++j)
+      FIO_ASSERT(!((uint8_t *)&d)[j],
+                 "NULL / empty PEM input %zu must clear the key",
+                 i);
+  }
+}
+
+/* *****************************************************************************
+ML-DSA-44 PKCS#8 keys (RFC 9881). pem.c is the build without FIO_MLDSA;
+pem-mldsa.c includes this file with it.
+***************************************************************************** */
+
+/** Loads a key from PEM into a prefilled `k`: a failed load must leave `k`
+ * all zero; either way the one owned DER buffer must be freed wiped. */
+FIO_SFUNC int pem_ml_load_pem(fio_pem_private_key_s *k, const char *pem) {
+  FIO_MEMSET(k, 0xA5, sizeof(*k));
+  pem_test_frees = pem_test_dirty_frees = 0;
+  pem_test_watch = 1;
+  int r = fio_pem_parse_private_key(k, pem, FIO_STRLEN(pem));
+  pem_test_watch = 0;
+  FIO_ASSERT(pem_test_frees == 1 && !pem_test_dirty_frees,
+             "the decoded DER must be freed wiped (frees %zu, dirty %zu)",
+             pem_test_frees,
+             pem_test_dirty_frees);
+  if (r) {
+    const uint8_t *p = (const uint8_t *)k;
+    uint8_t any = 0;
+    for (size_t i = 0; i < sizeof(*k); ++i)
+      any |= p[i];
+    FIO_ASSERT(!any, "failed PEM key load must clear the key");
+  }
+  return r;
+}
+
+/** ML-DSA-44 public key from the fixture's SPKI (the last 1312 DER bytes). */
+FIO_SFUNC const uint8_t *pem_ml_spki_pk(uint8_t *der, size_t cap) {
+  fio_pem_s blk;
+  FIO_ASSERT(fio_pem_parse(&blk,
+                           der,
+                           cap,
+                           fio___test_mldsa_spki,
+                           FIO_STRLEN(fio___test_mldsa_spki)) &&
+                 blk.der_len == 22 + 1312,
+             "ML-DSA SPKI fixture");
+  return blk.der + blk.der_len - 1312;
+}
+
+#if !defined(H___FIO_MLDSA___H)
+/** Without FIO_MLDSA, ML-DSA keys are an unknown algorithm. */
+FIO_SFUNC void FIO_NAME_TEST(stl, pem_mldsa)(void) {
+  fio_pem_private_key_s k;
+  FIO_ASSERT(FIO_PEM_KEY_MLDSA44 == 5, "FIO_PEM_KEY_MLDSA44 value");
+  FIO_ASSERT(pem_ml_load_pem(&k, fio___test_mldsa_key_seed) &&
+                 pem_ml_load_pem(&k, fio___test_mldsa_key_priv) &&
+                 pem_ml_load_pem(&k, fio___test_mldsa_key_both),
+             "ML-DSA keys must not load without FIO_MLDSA");
+  /* the other algorithms are unaffected */
+  FIO_ASSERT(!pem_ml_load_pem(&k, fio___pem_test_ed25519_pkcs8) &&
+                 k.type == FIO_PEM_KEY_ED25519,
+             "Ed25519 PKCS#8 regression");
+  fio_pem_private_key_clear(&k);
+}
+#else
+/** DER builder */
+typedef struct {
+  uint8_t b[8192];
+  size_t n;
+} pem_ml_buf_s;
+
+FIO_SFUNC void pem_ml_raw(pem_ml_buf_s *o, const void *d, size_t n) {
+  FIO_ASSERT(o->n + n <= sizeof(o->b), "pem_ml_buf_s overflow");
+  if (n)
+    FIO_MEMCPY(o->b + o->n, d, n);
+  o->n += n;
+}
+
+/** TLV with a minimal length, or one octet longer with `non_minimal`. */
+FIO_SFUNC void pem_ml_tlv(pem_ml_buf_s *o,
+                          uint8_t tag,
+                          const void *d,
+                          size_t n,
+                          int non_minimal) {
+  uint8_t h[5] = {tag};
+  size_t l = 1;
+  if (n < 0x80 && !non_minimal)
+    h[l++] = (uint8_t)n;
+  else if (n < 0x100 && !(non_minimal && n >= 0x80))
+    h[l++] = 0x81, h[l++] = (uint8_t)n;
+  else if (n < 0x10000 && !(non_minimal && n >= 0x100))
+    h[l++] = 0x82, h[l++] = (uint8_t)(n >> 8), h[l++] = (uint8_t)n;
+  else
+    h[l++] = 0x83, h[l++] = (uint8_t)(n >> 16), h[l++] = (uint8_t)(n >> 8),
+    h[l++] = (uint8_t)n;
+  pem_ml_raw(o, h, l);
+  pem_ml_raw(o, d, n);
+}
+
+/** Key pair from a seed filled with `fill` + i. */
+typedef struct {
+  uint8_t seed[32];
+  uint8_t pk[1312];
+  uint8_t sk[2560];
+} pem_ml_key_s;
+
+FIO_SFUNC void pem_ml_key(pem_ml_key_s *k, uint8_t fill) {
+  for (size_t i = 0; i < 32; ++i)
+    k->seed[i] = (uint8_t)(fill + i);
+  FIO_ASSERT(!fio_mldsa44_keypair_derand(k->pk, k->sk, k->seed),
+             "ML-DSA keypair_derand");
+}
+
+/** PKCS#8 parts (see pem_ml_p8). */
+enum {
+  PEM_ML_SEED = 1,     /* privateKey CHOICE: seed */
+  PEM_ML_EXP = 2,      /* privateKey CHOICE: expandedKey */
+  PEM_ML_BOTH = 3,     /* privateKey CHOICE: both */
+  PEM_ML_V2 = 1 << 2,  /* version 1 (v2) */
+  PEM_ML_PUB = 1 << 3, /* v2 publicKey [1] */
+  PEM_ML_ATTR = 1 << 4 /* empty attributes [0] */
+};
+
+/** The CHOICE of `k` (form 1..3) into `o`. */
+FIO_SFUNC void pem_ml_choice(pem_ml_buf_s *o,
+                             const uint8_t *seed,
+                             const uint8_t *sk,
+                             unsigned form) {
+  pem_ml_buf_s t = {{0}, 0};
+  o->n = 0;
+  if (form == PEM_ML_SEED)
+    pem_ml_tlv(o, 0x80, seed, 32, 0);
+  else if (form == PEM_ML_EXP)
+    pem_ml_tlv(o, 0x04, sk, 2560, 0);
+  else {
+    pem_ml_tlv(&t, 0x04, seed, 32, 0);
+    pem_ml_tlv(&t, 0x04, sk, 2560, 0);
+    pem_ml_tlv(o, 0x30, t.b, t.n, 0);
+  }
+}
+
+/** OneAsymmetricKey around a raw CHOICE (`choice`), optional raw publicKey
+ * TLV (`pub`), raw AlgorithmIdentifier parameters (`params`) and OID. */
+FIO_SFUNC void pem_ml_p8_raw(pem_ml_buf_s *o,
+                             uint8_t version,
+                             const pem_ml_buf_s *choice,
+                             const pem_ml_buf_s *pub,
+                             const uint8_t *params,
+                             size_t params_len,
+                             int attributes,
+                             uint8_t oid_last) {
+  static pem_ml_buf_s in, alg;
+  fio_u128 oid = FIO_X509_OID_ML_DSA_44;
+  static const uint8_t attr[] = {0xA0, 0x00};
+  in.n = alg.n = o->n = 0;
+  oid.u8[oid.u8[15] - 1] = oid_last;
+  pem_ml_tlv(&in, 0x02, &version, 1, 0);
+  pem_ml_tlv(&alg, 0x06, oid.u8, oid.u8[15], 0);
+  pem_ml_raw(&alg, params, params_len);
+  pem_ml_tlv(&in, 0x30, alg.b, alg.n, 0);
+  pem_ml_tlv(&in, 0x04, choice->b, choice->n, 0);
+  if (attributes)
+    pem_ml_raw(&in, attr, sizeof(attr));
+  if (pub)
+    pem_ml_raw(&in, pub->b, pub->n);
+  pem_ml_tlv(o, 0x30, in.b, in.n, 0);
+}
+
+/** v2 publicKey [1] IMPLICIT BIT STRING TLV: unused-bits octet + key. */
+FIO_SFUNC void pem_ml_pub(pem_ml_buf_s *o,
+                          const uint8_t *pk,
+                          size_t len,
+                          uint8_t unused,
+                          int non_minimal) {
+  static uint8_t v[1 + 1313];
+  FIO_ASSERT(len <= 1313, "publicKey size");
+  v[0] = unused;
+  FIO_MEMCPY(v + 1, pk, len);
+  o->n = 0;
+  pem_ml_tlv(o, 0x81, v, 1 + len, non_minimal);
+}
+
+/** Well-formed PKCS#8 of `k` (form | PEM_ML_V2 | PEM_ML_PUB | PEM_ML_ATTR) */
+FIO_SFUNC void pem_ml_p8(pem_ml_buf_s *o, const pem_ml_key_s *k, unsigned f) {
+  static pem_ml_buf_s c, p;
+  pem_ml_choice(&c, k->seed, k->sk, f & 3);
+  pem_ml_pub(&p, k->pk, 1312, 0, 0);
+  pem_ml_p8_raw(o,
+                (uint8_t)!!(f & (PEM_ML_V2 | PEM_ML_PUB)),
+                &c,
+                (f & PEM_ML_PUB) ? &p : NULL,
+                NULL,
+                0,
+                !!(f & PEM_ML_ATTR),
+                0x11);
+}
+
+/** DER -> "PRIVATE KEY" PEM (NUL terminated) in `pem` (12288 bytes). */
+FIO_SFUNC char *pem_ml_pem(char pem[12288], const pem_ml_buf_s *der) {
+  fio_str_info_s s = FIO_STR_INFO3(pem, 0, 12288 - 64);
+  static const char head[] = "-----BEGIN PRIVATE KEY-----\n";
+  static const char tail[] = "\n-----END PRIVATE KEY-----\n";
+  FIO_MEMCPY(pem, head, sizeof(head) - 1);
+  s.len = sizeof(head) - 1;
+  FIO_ASSERT(!fio_string_write_base64enc(&s, NULL, der->b, der->n, 0),
+             "base64 encoding");
+  FIO_MEMCPY(s.buf + s.len, tail, sizeof(tail));
+  return pem;
+}
+
+/** DER -> "PRIVATE KEY" PEM -> fio_pem_parse_private_key */
+FIO_SFUNC int pem_ml_load(fio_pem_private_key_s *k, const pem_ml_buf_s *der) {
+  static char pem[12288];
+  return pem_ml_load_pem(k, pem_ml_pem(pem, der));
+}
+
+/** Expects a successful load of `k`'s key from `der`. */
+FIO_SFUNC void pem_ml_expect(const pem_ml_buf_s *der,
+                             const pem_ml_key_s *k,
+                             int has_seed,
+                             const char *name) {
+  static fio_pem_private_key_s key;
+  FIO_ASSERT(!pem_ml_load(&key, der), "ML-DSA PKCS#8 (%s) should load", name);
+  FIO_ASSERT(key.type == FIO_PEM_KEY_MLDSA44 &&
+                 key.mldsa44.has_seed == has_seed &&
+                 !FIO_MEMCMP(key.mldsa44.pk, k->pk, 1312) &&
+                 !FIO_MEMCMP(key.mldsa44.sk, k->sk, 2560),
+             "ML-DSA PKCS#8 (%s): key material",
+             name);
+  for (size_t i = 0; i < 32; ++i)
+    FIO_ASSERT(key.mldsa44.seed[i] == (has_seed ? k->seed[i] : 0),
+               "ML-DSA PKCS#8 (%s): seed",
+               name);
+  fio_pem_private_key_clear(&key);
+}
+
+/** A contended PKCS#8 load; only the worker touches the parser's scratch. */
+typedef struct {
+  const pem_ml_buf_s *der;
+  const pem_ml_key_s *key;
+  unsigned started, done;
+  int has_seed;
+} pem_ml_pool_s;
+
+FIO_SFUNC void *pem_ml_pool_worker(void *arg) {
+  pem_ml_pool_s *o = (pem_ml_pool_s *)arg;
+  fio_atomic_or(&o->started, 1);
+  pem_ml_expect(o->der, o->key, o->has_seed, "pool wait / resume");
+  fio_atomic_or(&o->done, 1);
+  return NULL;
+}
+
+FIO_SFUNC void FIO_NAME_TEST(stl, pem_mldsa)(void) {
+  static fio_pem_private_key_s k[3];
+  static pem_ml_key_s a, b;
+  static pem_ml_buf_s der, c, p;
+  static uint8_t spki[2048];
+  static uint8_t sk2[2560];
+  const uint8_t *pk = pem_ml_spki_pk(spki, sizeof(spki));
+
+  /* OpenSSL 3.6.1 fixtures: seed, expandedKey, both (seed 20..3f) */
+  FIO_ASSERT(!pem_ml_load_pem(k + 0, fio___test_mldsa_key_seed) &&
+                 !pem_ml_load_pem(k + 1, fio___test_mldsa_key_priv) &&
+                 !pem_ml_load_pem(k + 2, fio___test_mldsa_key_both),
+             "OpenSSL ML-DSA-44 keys (3 formats) should load");
+  for (size_t i = 0; i < 3; ++i) {
+    FIO_ASSERT(k[i].type == FIO_PEM_KEY_MLDSA44 &&
+                   k[i].mldsa44.has_seed == (i != 1) &&
+                   !FIO_MEMCMP(k[i].mldsa44.pk, pk, 1312) &&
+                   !FIO_MEMCMP(k[i].mldsa44.sk, k[0].mldsa44.sk, 2560),
+               "OpenSSL ML-DSA key %zu: pk must equal OpenSSL's -pubout",
+               i);
+    for (size_t j = 0; j < 32; ++j)
+      FIO_ASSERT(k[i].mldsa44.seed[j] == (i == 1 ? 0 : 0x20 + j),
+                 "OpenSSL ML-DSA key %zu: seed",
+                 i);
+  }
+  fio_pem_private_key_clear(k + 1);
+  for (size_t j = 0; j < sizeof(k[1]); ++j)
+    FIO_ASSERT(!((uint8_t *)(k + 1))[j], "fio_pem_private_key_clear");
+  fio_pem_private_key_clear(k);
+  fio_pem_private_key_clear(k + 2);
+
+  /* well-formed: 3 formats x {v1, v2, v2 + publicKey}, attributes */
+  pem_ml_key(&a, 0x40);
+  pem_ml_key(&b, 0x60);
+  for (unsigned f = PEM_ML_SEED; f <= PEM_ML_BOTH; ++f) {
+    static const unsigned extra[] = {0,
+                                     PEM_ML_V2,
+                                     PEM_ML_PUB,
+                                     PEM_ML_ATTR,
+                                     PEM_ML_ATTR | PEM_ML_PUB};
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) {
+      pem_ml_p8(&der, &a, f | extra[i]);
+      pem_ml_expect(&der, &a, f != PEM_ML_EXP, "well-formed");
+    }
+  }
+
+  /* expanded-only check limit: K (bytes 32..63) is not checkable, but the
+   * both format compares the whole expanded key with the seed's */
+  FIO_MEMCPY(sk2, a.sk, 2560);
+  sk2[40] ^= 1;
+  pem_ml_choice(&c, a.seed, sk2, PEM_ML_EXP);
+  pem_ml_p8_raw(&der, 0, &c, NULL, NULL, 0, 0, 0x11);
+  FIO_ASSERT(!pem_ml_load(k, &der) && !FIO_MEMCMP(k->mldsa44.pk, a.pk, 1312),
+             "expandedKey with a replaced K loads (documented limit)");
+  fio_pem_private_key_clear(k);
+  pem_ml_choice(&c, a.seed, sk2, PEM_ML_BOTH);
+  pem_ml_p8_raw(&der, 0, &c, NULL, NULL, 0, 0, 0x11);
+  FIO_ASSERT(pem_ml_load(k, &der), "both: replaced K must fail");
+
+  /* malformed: each must fail and leave the key zeroed */
+  {
+    static const uint8_t p_null[] = {0x05, 0x00};
+    static const uint8_t p_int[] = {0x02, 0x01, 0x00};
+    static const struct {
+      int kind;
+      const char *name;
+    } t[] = {
+        {1, "params NULL"},
+        {2, "params INTEGER"},
+        {3, "seed 31 bytes"},
+        {4, "seed 33 bytes"},
+        {5, "expandedKey 2559 bytes"},
+        {6, "expandedKey 2561 bytes"},
+        {7, "seed EXPLICIT [0] (A0)"},
+        {8, "seed as OCTET STRING"},
+        {9, "expandedKey as [0]"},
+        {10, "both: third element"},
+        {11, "both: seed 31 bytes"},
+        {12, "both: expandedKey 2559 bytes"},
+        {13, "both: swapped elements"},
+        {14, "both: seed tagged [0]"},
+        {15, "trailing byte after the CHOICE"},
+        {16, "empty privateKey"},
+        {17, "seed: non-minimal length"},
+        {18, "expandedKey: non-minimal length"},
+        {19, "both: seed / expandedKey mismatch"},
+        {20, "expandedKey: t0 byte changed"},
+        {21, "expandedKey: tr byte changed"},
+        {22, "expandedKey: s1 coefficient out of range"},
+        {23, "publicKey with version 0"},
+        {24, "publicKey of another key"},
+        {25, "publicKey 1311 bytes"},
+        {26, "publicKey 1313 bytes"},
+        {27, "publicKey unused bits 1"},
+        {28, "publicKey non-minimal length"},
+        {29, "version 2"},
+        {30, "ML-DSA-65 OID"},
+        {31, "publicKey [1] constructed"},
+        {32, "both: non-minimal SEQUENCE length"},
+        {33, "expandedKey: s2 coefficient out of range"},
+        {34, "both: expandedKey tagged [0]"},
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); ++i) {
+      static pem_ml_buf_s in;
+      const pem_ml_buf_s *pub = NULL;
+      const uint8_t *params = NULL;
+      size_t params_len = 0;
+      uint8_t version = 0, oid_last = 0x11;
+      c.n = in.n = 0;
+      FIO_MEMCPY(sk2, a.sk, 2560);
+      switch (t[i].kind) {
+      case 1:
+        params = p_null, params_len = 2;
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        break;
+      case 2:
+        params = p_int, params_len = 3;
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        break;
+      case 3: pem_ml_tlv(&c, 0x80, a.seed, 31, 0); break;
+      case 4: pem_ml_tlv(&c, 0x80, sk2, 33, 0); break;
+      case 5: pem_ml_tlv(&c, 0x04, a.sk, 2559, 0); break;
+      case 6:
+        FIO_MEMCPY(der.b, a.sk, 2560);
+        der.b[2560] = 0;
+        pem_ml_tlv(&c, 0x04, der.b, 2561, 0);
+        break;
+      case 7:
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&c, 0xA0, in.b, in.n, 0);
+        break;
+      case 8: pem_ml_tlv(&c, 0x04, a.seed, 32, 0); break;
+      case 9: pem_ml_tlv(&c, 0x80, a.sk, 2560, 0); break;
+      case 10:
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&in, 0x04, a.sk, 2560, 0);
+        pem_ml_tlv(&in, 0x04, NULL, 0, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      case 11:
+        pem_ml_tlv(&in, 0x04, a.seed, 31, 0);
+        pem_ml_tlv(&in, 0x04, a.sk, 2560, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      case 12:
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&in, 0x04, a.sk, 2559, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      case 13:
+        pem_ml_tlv(&in, 0x04, a.sk, 2560, 0);
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      case 14:
+        pem_ml_tlv(&in, 0x80, a.seed, 32, 0);
+        pem_ml_tlv(&in, 0x04, a.sk, 2560, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      case 15:
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        pem_ml_raw(&c, "", 1);
+        break;
+      case 16: break;
+      case 17: pem_ml_tlv(&c, 0x80, a.seed, 32, 1); break;
+      case 18: pem_ml_tlv(&c, 0x04, a.sk, 2560, 1); break;
+      case 19: pem_ml_choice(&c, a.seed, b.sk, PEM_ML_BOTH); break;
+      case 20:
+        sk2[128 + 384 + 384 + 7] ^= 1; /* t0 */
+        pem_ml_choice(&c, a.seed, sk2, PEM_ML_EXP);
+        break;
+      case 21:
+        sk2[64 + 3] ^= 1; /* tr */
+        pem_ml_choice(&c, a.seed, sk2, PEM_ML_EXP);
+        break;
+      case 22:
+        sk2[128] = 0xFF; /* s1[0][0] = 2 - 7 */
+        pem_ml_choice(&c, a.seed, sk2, PEM_ML_EXP);
+        break;
+      case 23:
+      case 24:
+      case 25:
+      case 26:
+      case 27:
+      case 28:
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        version = (uint8_t)(t[i].kind != 23);
+        if (t[i].kind == 25 || t[i].kind == 26)
+          FIO_MEMCPY(der.b, a.pk, 1312), der.b[1312] = 0;
+        pem_ml_pub(&p,
+                   t[i].kind == 24 ? b.pk : (t[i].kind >= 25 ? der.b : a.pk),
+                   t[i].kind == 25   ? 1311
+                   : t[i].kind == 26 ? 1313
+                                     : 1312,
+                   (uint8_t)(t[i].kind == 27),
+                   t[i].kind == 28);
+        pub = &p;
+        break;
+      case 29:
+        version = 2;
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        break;
+      case 30:
+        oid_last = 0x12;
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        break;
+      case 31:
+        version = 1;
+        pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+        pem_ml_pub(&p, a.pk, 1312, 0, 0);
+        p.b[0] = 0xA1;
+        pub = &p;
+        break;
+      case 32:
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&in, 0x04, a.sk, 2560, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 1);
+        break;
+      case 33:
+        sk2[128 + 384] = 0x07; /* s2[0][0] = 2 - 7 */
+        pem_ml_choice(&c, a.seed, sk2, PEM_ML_EXP);
+        break;
+      case 34:
+        pem_ml_tlv(&in, 0x04, a.seed, 32, 0);
+        pem_ml_tlv(&in, 0x80, a.sk, 2560, 0);
+        pem_ml_tlv(&c, 0x30, in.b, in.n, 0);
+        break;
+      }
+      pem_ml_p8_raw(&der, version, &c, pub, params, params_len, 0, oid_last);
+      FIO_ASSERT(pem_ml_load(k, &der), "ML-DSA PKCS#8 (%s) must fail", t[i].name);
+    }
+  }
+
+  /* Every PKCS#8 form waits for scratch, then resumes with one free slot. */
+  {
+    fio___mldsa_scratch_u *held[4];
+    for (unsigned f = PEM_ML_SEED; f <= PEM_ML_BOTH; ++f) {
+      pem_ml_p8(&der, &a, f);
+      for (size_t i = 0; i < 4; ++i)
+        FIO_ASSERT((held[i] = fio___mldsa_scratch_try()), "pool slot %zu", i);
+      FIO_ASSERT(!fio___mldsa_scratch_try(), "pool must be exhausted");
+      pem_ml_pool_s o = {.der = &der, .key = &a, .has_seed = f != PEM_ML_EXP};
+      fio_thread_t thread;
+      FIO_ASSERT(!fio_thread_create(&thread, pem_ml_pool_worker, &o),
+                 "PKCS#8 pool worker");
+      while (!fio_atomic_add(&o.started, 0))
+        fio_thread_yield();
+      int64_t until = fio_time_milli() + 10;
+      while (!fio_atomic_add(&o.done, 0) && fio_time_milli() < until)
+        fio_thread_yield();
+      unsigned early = fio_atomic_add(&o.done, 0);
+      /* One free slot suffices even for the combined seed + expanded form. */
+      FIO_ASSERT(!fio___mldsa_scratch_free(held[3]), "pool release");
+      FIO_ASSERT(!fio_thread_join(&thread), "PKCS#8 pool worker join");
+      for (size_t i = 0; i < 3; ++i)
+        FIO_ASSERT(!fio___mldsa_scratch_free(held[i]), "pool release");
+      FIO_ASSERT(!early,
+                 "ML-DSA PKCS#8 form %u must wait for scratch",
+                 f);
+    }
+    for (unsigned f = PEM_ML_SEED; f <= PEM_ML_BOTH; ++f) {
+      pem_ml_p8(&der, &a, f);
+      pem_ml_expect(&der, &a, f != PEM_ML_EXP, "after pool release");
+    }
+  }
+
+  /* reuse: seed / both, then expandedKey into the same key (no clear) */
+  {
+    static char pem[12288];
+    for (unsigned f = PEM_ML_SEED; f <= PEM_ML_BOTH; f += 2) {
+      pem_ml_p8(&der, &a, f);
+      pem_ml_pem(pem, &der);
+      FIO_ASSERT(!fio_pem_parse_private_key(k, pem, FIO_STRLEN(pem)) &&
+                     k->mldsa44.has_seed == 1,
+                 "ML-DSA reuse: form %u should load with its seed",
+                 f);
+      pem_ml_p8(&der, &b, PEM_ML_EXP);
+      pem_ml_pem(pem, &der);
+      FIO_ASSERT(!fio_pem_parse_private_key(k, pem, FIO_STRLEN(pem)) &&
+                     k->type == FIO_PEM_KEY_MLDSA44 &&
+                     !k->mldsa44.has_seed &&
+                     !FIO_MEMCMP(k->mldsa44.sk, b.sk, 2560) &&
+                     !FIO_MEMCMP(k->mldsa44.pk, b.pk, 1312),
+                 "ML-DSA reuse: expandedKey after form %u",
+                 f);
+      for (size_t j = 0; j < 32; ++j)
+        FIO_ASSERT(!k->mldsa44.seed[j],
+                   "ML-DSA reuse: stale seed after form %u",
+                   f);
+    }
+  }
+
+  /* direct call: a failed CHOICE wipes the partial ML-DSA output */
+  {
+    static fio_pem_private_key_s d;
+    pem_ml_choice(&c, a.seed, b.sk, PEM_ML_BOTH);
+    FIO_MEMSET(&d, 0, sizeof(d));
+    FIO_ASSERT(fio___pem_parse_mldsa44(&d, c.b, c.n, NULL, 0) &&
+                   d.type == FIO_PEM_KEY_UNKNOWN,
+               "direct ML-DSA CHOICE mismatch must fail");
+    for (size_t j = 0; j < sizeof(d); ++j)
+      FIO_ASSERT(!((uint8_t *)&d)[j], "partial ML-DSA output must be wiped");
+  }
+
+  /* direct call: `pub_len` bounds the publicKey TLV read (header aside) */
+  {
+    static fio_pem_private_key_s d;
+    pem_ml_choice(&c, a.seed, a.sk, PEM_ML_SEED);
+    pem_ml_pub(&p, a.pk, 1312, 0, 0);
+    FIO_ASSERT(!fio___pem_parse_mldsa44(&d, c.b, c.n, p.b, p.n) &&
+                   d.type == FIO_PEM_KEY_MLDSA44,
+               "direct ML-DSA call with a matching publicKey should load");
+    for (size_t n = p.n - 1; n <= p.n + 1; n += 2) {
+      FIO_MEMSET(&d, 0, sizeof(d));
+      FIO_ASSERT(fio___pem_parse_mldsa44(&d, c.b, c.n, p.b, n) &&
+                     d.type == FIO_PEM_KEY_UNKNOWN,
+                 "direct ML-DSA call: publicKey length %zu must fail",
+                 n);
+      for (size_t j = 0; j < sizeof(d); ++j)
+        FIO_ASSERT(!((uint8_t *)&d)[j], "rejected ML-DSA output must be zero");
+    }
+  }
+  fio_pem_private_key_clear(k);
+}
+#endif /* H___FIO_MLDSA___H */
+
+/* *****************************************************************************
 Main
 ***************************************************************************** */
 int main(void) {
@@ -1244,6 +1869,8 @@ int main(void) {
   FIO_NAME_TEST(stl, pem_p384_keys)();
   FIO_NAME_TEST(stl, pem_key_schema)();
   FIO_NAME_TEST(stl, pem_certificate_lifetime)();
+  FIO_NAME_TEST(stl, pem_private_key_args)();
+  FIO_NAME_TEST(stl, pem_mldsa)();
 #if HAVE_OPENSSL
   FIO_NAME_TEST(stl, pem_openssl_key_compare)();
   FIO_NAME_TEST(stl, pem_openssl_p384_compare)();

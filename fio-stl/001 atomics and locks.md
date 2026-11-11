@@ -4,13 +4,14 @@ Concurrency primitives live in [`./000 core.h`](./000%20core.h). The lock select
 
 ## Atomic operations
 
-All atomic macros use sequentially consistent ordering. They work on a pointer to the object and return the **previous** value, unless the name ends in `_fetch`, in which case they return the **new** value.
+All atomic macros use sequentially consistent ordering, except `fio_atomic_load` (acquire) and `fio_atomic_store` (release). They work on a pointer to the object and return the **previous** value, unless the name ends in `_fetch`, in which case they return the **new** value.
 
 ### Load and exchange
 
 | Macro | Returns | Notes |
 |---|---|---|
-| `fio_atomic_load(dest, p_obj)` | assigns value to `dest` | Atomic read of `*p_obj`. |
+| `fio_atomic_load(dest, p_obj)` | assigns value to `dest` Acquire read of `*p_obj`; never writes memory (no CAS loop). |
+| `fio_atomic_store(p_obj, value)` | nothing | Release write of `*p_obj = value`; earlier reads / writes can't move after it. Never reads memory (no CAS loop). |
 | `fio_atomic_exchange(p_obj, value)` | previous value | Atomically sets `*p_obj = value`. |
 | `fio_atomic_compare_exchange_p(p_obj, p_expected, p_desired)` | `1` on success, `0` on failure | System-specific compare-and-swap. `p_expected` may be overwritten with the current value. |
 
@@ -33,45 +34,31 @@ The implementation prefers GCC/Clang `__atomic` builtins, falls back to legacy `
 
 ## Spinlocks
 
-The default lock is an 8-bit spinlock with one main lock and seven sub-locks packed into the same byte.
+The spinlock is a single word, `fio_lock_i`. Embed it wherever it's needed: inside a struct, a lock usually shares a cache line with the data it protects, which is what the lock holder wants.
+
+For global or static locks, use `fio_lock_line_s`. It wraps a `fio_lock_i` in a whole cache line (`FIO_CACHE_LINE_SIZE` bytes, aligned to that size), so threads spinning on the lock never contend for the cache line of nearby data or of a neighbouring lock.
 
 | Type / macro | Meaning |
 |---|---|
-| `fio_lock_i` | `volatile unsigned char` spinlock type. |
-| `FIO_LOCK_INIT` | Initializer (`0`). |
-| `FIO_LOCK_SUBLOCK(i)` | Bit mask for sub-lock `i` (`0` to `7`). Combine with `\|`. |
+| `fio_lock_i` | Spinlock type (`volatile size_t`). |
+| `fio_lock_line_s` | Cache-line spinlock: `{ fio_lock_i lock; padding }`, aligned to `FIO_CACHE_LINE_SIZE`. Pass `&x.lock` to the lock functions. |
+| `FIO_LOCK_INIT` | Initializer and reset value: `0`. Use `fio_lock_i l = FIO_LOCK_INIT;` or `fio_lock_line_s g = {FIO_LOCK_INIT};`. To reset a lock, assign it: `l = FIO_LOCK_INIT;` or `g.lock = FIO_LOCK_INIT;`. |
+| `FIO_CACHE_LINE_SIZE` | Size and alignment of `fio_lock_line_s`. See [version and settings](./001%20version%20and%20settings.md). |
 
-### Single lock API
+Use `fio_lock_line_s` only where its alignment is honoured, which is static storage: globals, `static` variables and static arrays. Heap memory from `malloc` (or the facil.io allocator) is usually less aligned than a cache line, and a struct embedding `fio_lock_line_s` inherits the cache-line alignment and grows to whole cache lines. Embed a plain `fio_lock_i` in heap-allocated structs.
 
-| Function | Behavior |
-|---|---|
-| `uint8_t fio_trylock(fio_lock_i *lock)` | Try to acquire the main lock. Returns `0` on success, `1` on failure. |
-| `void fio_lock(fio_lock_i *lock)` | Busy-wait until the main lock is acquired. Avoid long waits. |
-| `void fio_unlock(fio_lock_i *lock)` | Release the main lock. |
-| `uint8_t fio_is_locked(fio_lock_i *lock)` | Returns non-zero if the main lock is held. |
-
-### Group lock API
+### Lock API
 
 | Function | Behavior |
 |---|---|
-| `uint8_t fio_trylock_group(fio_lock_i *lock, uint8_t group)` | Try to acquire a group of sub-locks. Returns `0` on success, `1` on failure. |
-| `void fio_lock_group(fio_lock_i *lock, uint8_t group)` | Busy-wait until the whole group is acquired. |
-| `void fio_unlock_group(fio_lock_i *lock, uint8_t group)` | Release a group of sub-locks. |
-| `uint8_t fio_is_group_locked(fio_lock_i *lock, uint8_t group)` | Returns non-zero if any sub-lock in `group` is held. |
-| `uint8_t fio_trylock_full(fio_lock_i *lock)` | Try to lock all sub-locks at once. |
-| `void fio_lock_full(fio_lock_i *lock)` | Busy-wait until every sub-lock is acquired. |
-| `void fio_unlock_full(fio_lock_i *lock)` | Release every sub-lock. |
+| `bool fio_trylock(fio_lock_i *lock)` | Try to acquire the lock. Returns `0` on success, `1` if it is already held. Reads the lock before writing to it, so a failed attempt doesn't take the cache line in exclusive mode. |
+| `void fio_lock(fio_lock_i *lock)` | Busy-wait until the lock is acquired. Calls `FIO_THREAD_YIELD()` between attempts and, periodically, `FIO_THREAD_RESCHEDULE()`. Avoid long waits. |
+| `bool fio_unlock(fio_lock_i *lock)` | Release the lock. Returns non-zero if the lock wasn't held (an unbalanced unlock), otherwise `0`. |
+| `bool fio_is_locked(fio_lock_i *lock)` | Returns non-zero if the lock is held. |
 
-Example:
+`lock` must point to a valid lock. Passing `NULL` is undefined.
 
-```c
-fio_lock_i lock = FIO_LOCK_INIT;
-if (!fio_trylock_group(&lock,
-                       FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2))) {
-  /* critical section */
-  fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2));
-}
-```
+The lock is not recursive. It is not fair: waiters are not served in arrival order.
 
 ## Atomic bitmap access
 
@@ -92,15 +79,8 @@ Operate on a single bit inside a byte array. All four helpers are atomic at the 
 |---|---|
 | `FIO_USE_THREAD_MUTEX_TMP` | Per-include override. Defaults to `FIO_USE_THREAD_MUTEX`. |
 | `FIO_THREADS` | Defined when OS mutexes are selected. |
-| `FIO___LOCK_NAME` | Human-readable name of the selected lock type. |
-| `FIO___LOCK_TYPE` | The selected lock type (`fio_thread_mutex_t` or `fio_lock_i`). |
-| `FIO___LOCK_INIT` | Initializer for the selected lock type. |
-| `FIO___LOCK_DESTROY(lock)` | Destroy a lock instance. |
-| `FIO___LOCK_LOCK(lock)` | Acquire the lock. |
-| `FIO___LOCK_TRYLOCK(lock)` | Try to acquire the lock. |
-| `FIO___LOCK_UNLOCK(lock)` | Release the lock. |
 
-These macros are used by modules that need thread safety but do not care which lock type is active.
+Modules that need thread safety use the selected lock type internally.
 
 ## Thread scheduling hints
 
@@ -110,4 +90,4 @@ Defined in [`./000 core.h`](./000%20core.h) and used by the spinlock back-off lo
 |---|---|
 | `FIO_THREAD_WAIT(nano_sec)` | Sleep the current thread for about `nano_sec` nanoseconds. POSIX uses `nanosleep`; Windows uses `Sleep` (rounded up to at least 1 ms). |
 | `FIO_THREAD_YIELD()` | Hint to the CPU that the thread is spinning. Emits `pause` on x86, `yield` on ARM, calls `YieldProcessor()` on MSVC, or falls back to `sched_yield()` on POSIX. |
-| `FIO_THREAD_RESCHEDULE()` | Short sleep via `FIO_THREAD_WAIT(4)`. Used by `fio_lock_group` to back off without fully suspending the thread. |
+| `FIO_THREAD_RESCHEDULE()` | Short sleep via `FIO_THREAD_WAIT(4)`. Used periodically by `fio_lock` to back off without fully suspending the thread. |

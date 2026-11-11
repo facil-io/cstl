@@ -175,7 +175,7 @@ State Callback Global State and Locks
 ***************************************************************************** */
 /* use `weak` instead of `static` to make sure state callbacks are global. */
 FIO_WEAK_VAR fio___state_map_s FIO___STATE_TASKS_ARRAY[FIO_CALL_NEVER + 1];
-FIO_WEAK_VAR fio_lock_i FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER + 1];
+FIO_WEAK_VAR fio_lock_line_s FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER + 1];
 /* The initialize queue lock protects this state and the deferred task list.
  * 0: not started, 1: preparing snapshot, 2: dispatching, 3: complete. */
 typedef struct fio___state_pending_s {
@@ -188,9 +188,9 @@ FIO_WEAK_VAR fio___state_pending_s *fio___state_init_pending_tail;
 
 FIO_IFUNC void fio_state_callback_clear_all(void) {
   for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     fio___state_map_destroy(FIO___STATE_TASKS_ARRAY + i);
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
   }
   FIO_LOG_DEBUG2("(%d) fio_state_callback maps have been cleared.",
                  fio_getpid());
@@ -209,7 +209,7 @@ SFUNC void fio_state_callback_add(fio_state_event_type_e e,
     return;
   fio___state_task_s t = {.func = func, .arg = arg};
   unsigned phase = 0;
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (e == FIO_CALL_ON_INITIALIZE)
     phase = fio___state_init_phase;
   if (phase == 2) {
@@ -226,7 +226,7 @@ SFUNC void fio_state_callback_add(fio_state_event_type_e e,
     fio___state_init_pending_tail = p;
   }
   fio___state_map_set(FIO___STATE_TASKS_ARRAY + (uintptr_t)e, t, 0);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (phase == 3)
     func(arg);
 }
@@ -239,9 +239,9 @@ SFUNC int fio_state_callback_remove(fio_state_event_type_e e,
     return -1;
   int ret;
   fio___state_task_s t = {.func = func, .arg = arg};
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   ret = fio___state_map_remove(FIO___STATE_TASKS_ARRAY + (uintptr_t)e, t);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   return ret;
 }
 
@@ -249,9 +249,9 @@ SFUNC int fio_state_callback_remove(fio_state_event_type_e e,
 SFUNC void fio_state_callback_clear(fio_state_event_type_e e) {
   if ((uintptr_t)e >= FIO_CALL_NEVER)
     return;
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   fio___state_map_destroy(FIO___STATE_TASKS_ARRAY + (uintptr_t)e);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
 }
 
 FIO_SFUNC void fio___state_cleanup_task_at_exit(void *ignr_); /* fwd decl */
@@ -279,7 +279,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   if (e == FIO_CALL_IN_CHILD) {
     /* make sure the `in_child` events re-initializes all locks (child only). */
     for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-      FIO___STATE_TASKS_ARRAY_LOCK[i] = FIO_LOCK_INIT;
+      FIO___STATE_TASKS_ARRAY_LOCK[i].lock = FIO_LOCK_INIT;
     }
     fio_rand_on_fork(NULL); /* re-seed, so child and parent streams diverge */
   }
@@ -291,17 +291,17 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   size_t len = 0;
   if (e == FIO_CALL_ON_INITIALIZE) {
     /* FIO_CALL_ON_INITIALIZE should run only once */
-    if (fio_trylock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_NEVER))
+    if (fio_trylock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER].lock))
       return;
     /* State initialization that should run only once */
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
     fio___state_init_phase = 1;
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
     for (size_t i = 0; i < FIO_CALL_NEVER; ++i)
       if (i != FIO_CALL_ON_INITIALIZE) {
-        fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+        fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
         fio___state_map_reserve(FIO___STATE_TASKS_ARRAY + i, 32);
-        fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+        fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
       }
     fio_state_callback_add(FIO_CALL_AFTER_EXIT,
                            fio___state_cleanup_task_at_exit,
@@ -309,7 +309,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   }
 
   /* copy task queue while holding the lock */
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   FIO_LOG_DEBUG2("(%d) scheduling %s callbacks (%zu tasks).",
                  (int)(fio_getpid()),
                  FIO___STATE_TASKS_NAMES[e],
@@ -326,7 +326,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   }
   if (e == FIO_CALL_ON_INITIALIZE)
     fio___state_init_phase = 2;
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (!len && e != FIO_CALL_ON_INITIALIZE)
     return;
 
@@ -347,17 +347,17 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
      * never held while invoking a callback (callbacks may register callbacks).
      */
     for (;;) {
-      fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+      fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
       fio___state_pending_s *p = fio___state_init_pending_head;
       if (!p) {
         fio___state_init_phase = 3;
-        fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+        fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
         break;
       }
       fio___state_init_pending_head = p->next;
       if (!p->next)
         fio___state_init_pending_tail = NULL;
-      fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+      fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
       p->task.func(p->task.arg);
       FIO_MEM_FREE(p, sizeof(*p));
     }
@@ -373,10 +373,10 @@ Debug Helpers
 FIO_IFUNC void fio_state_callback_print_state(void) {
   FIO_LOG2STDERR("DEBUG:    fio_state_callback maps state:");
   for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     const size_t count = FIO___STATE_TASKS_ARRAY[i].count;
     const size_t capa = fio___state_map_capa(FIO___STATE_TASKS_ARRAY + i);
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     fprintf(stderr,
             "\t%-32s %-4zu out of %-4zu\n",
             FIO___STATE_TASKS_NAMES[i],

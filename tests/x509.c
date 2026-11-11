@@ -8,8 +8,11 @@ matching, and TLS 1.3 Certificate message parsing. Self-signed certificates
 are generated with fio_x509_self_signed_cert using Ed25519 and P-256 key pairs
 so signatures are real and verifiable. OpenSSL-generated P-256 / P-384 chains
 with compressed public keys (SEC 1 02/03 || x) cover point decompression in
-signature and chain verification. Performance loops and external references
-are omitted.
+signature and chain verification. ML-DSA-44 (RFC 9881): this unit is the
+build without FIO_MLDSA (ML-DSA keys parse as UNKNOWN); x509-mldsa.c runs it
+with FIO_MLDSA (OpenSSL fixtures, malformed encodings, key usage profile,
+mixed chains, OpenSSL interop when available). Performance loops and external
+references are omitted.
 ***************************************************************************** */
 #define FIO_TIME
 #define FIO_SHA2
@@ -21,9 +24,13 @@ are omitted.
 #define FIO_P384
 #define FIO_X509
 #define FIO_PEM
+#ifdef FIO_MLDSA
+#define FIO_THREADS
+#endif
 #include "test-helpers.h"
 
 #include "ec-compressed-fixtures.h"
+#include "mldsa-fixtures.h"
 
 /* *****************************************************************************
 Static Test Certificate (minimal valid RSA parse-only)
@@ -789,7 +796,7 @@ DER Certificate Builder (Ed25519) for chain policy tests
 ***************************************************************************** */
 
 typedef struct {
-  uint8_t b[1536];
+  uint8_t b[6144]; /* ML-DSA-44 certificates are ~4 KB */
   size_t n;
 } x509_tb_s;
 
@@ -1466,7 +1473,7 @@ FIO_SFUNC void FIO_NAME_TEST(stl, x509_new_oids)(void) {
     uint8_t buf[32];
     char str[64];
     fio_der_element_s e;
-    size_t len = fio___der_encode_oid(buf, t[i].oid);
+    size_t len = fio_der_encode_oid(buf, t[i].oid);
     FIO_ASSERT(len && fio_der_parse(&e, buf, len) == buf + len,
                "OID encode failed");
     FIO_ASSERT(fio_der_parse_oid(&e, str, sizeof(str)) > 0 &&
@@ -1609,6 +1616,697 @@ FIO_SFUNC void FIO_NAME_TEST(stl, x509_compressed_ec)(void) {
 }
 
 /* *****************************************************************************
+ML-DSA-44 (RFC 9881): OpenSSL fixtures, malformed DER, key usage profile and
+mixed chains. This file is the build without ML-DSA support (ML-DSA keys are
+FIO_X509_KEY_UNKNOWN); x509-mldsa.c includes it with FIO_MLDSA (enabled).
+***************************************************************************** */
+
+/** Certificate PEM fixture (`pem`, or the line array `lines`) -> DER. */
+FIO_SFUNC size_t x509_ml_der(uint8_t *der,
+                             size_t cap,
+                             const char *pem,
+                             const char *const *lines) {
+  static char joined[8192];
+  size_t n = pem ? FIO_STRLEN(pem) : 0;
+  if (lines) {
+    n = fio___test_mldsa_pem(joined, sizeof(joined), lines);
+    pem = joined;
+  }
+  n = fio_pem_get_certificate_der(der, cap, pem, n);
+  FIO_ASSERT(n, "ML-DSA fixture: PEM decode failed");
+  return n;
+}
+
+/** The OpenSSL fixture certificates (mldsa-fixtures.h), as DER and parsed. */
+enum {
+  X509_FX_MLCA,
+  X509_FX_ML,
+  X509_FX_P256CA,
+  X509_FX_ML_BY_P256,
+  X509_FX_P256_BY_ML,
+  X509_FX_COUNT,
+  X509_FX_NONE = X509_FX_COUNT, /* no intermediate */
+};
+typedef struct {
+  uint8_t der[X509_FX_COUNT][6144];
+  size_t len[X509_FX_COUNT];
+  fio_x509_cert_s c[X509_FX_COUNT];
+} x509_ml_fx_s;
+
+FIO_SFUNC void x509_ml_fx_load(x509_ml_fx_s *f) {
+  /* the ML-DSA-signed ML-DSA certificates exceed one C string literal */
+  const char *pem[X509_FX_COUNT] = {NULL,
+                                    NULL,
+                                    fio___test_mldsa_p256ca,
+                                    fio___test_mldsa_ml_by_p256,
+                                    fio___test_mldsa_p256_by_ml};
+  const char *const *lines[X509_FX_COUNT] = {fio___test_mldsa_mlca_lines,
+                                             fio___test_mldsa_ml_lines};
+  for (size_t i = 0; i < X509_FX_COUNT; ++i) {
+    f->len[i] = x509_ml_der(f->der[i], sizeof(f->der[i]), pem[i], lines[i]);
+    FIO_ASSERT(!fio_x509_parse(f->c + i, f->der[i], f->len[i]),
+               "ML-DSA fixture %zu: parse failed (both builds must parse)",
+               i);
+  }
+}
+
+/** Verifies `leaf` (+ optional `ca`) for localhost / serverAuth against the
+ * single trust anchor `root`. */
+FIO_SFUNC int x509_ml_chain(const uint8_t *leaf,
+                            size_t leaf_len,
+                            const uint8_t *ca,
+                            size_t ca_len,
+                            const uint8_t *root,
+                            size_t root_len) {
+  fio_ubuf_info_s certs[2] = {FIO_UBUF_INFO2((uint8_t *)leaf, leaf_len),
+                              FIO_UBUF_INFO2((uint8_t *)ca, ca_len)};
+  const uint8_t *roots[1] = {root};
+  size_t root_lens[1] = {root_len};
+  fio_x509_trust_store_s trust = {.roots = roots,
+                                  .root_lens = root_lens,
+                                  .root_count = 1};
+  return fio_x509_verify_chain_purpose(certs,
+                                       ca ? 2 : 1,
+                                       "localhost",
+                                       1750000000,
+                                       &trust,
+                                       FIO_X509_PURPOSE_SERVER);
+}
+
+/** x509_ml_chain on fixture indexes (`ca` may be X509_FX_NONE). */
+FIO_SFUNC int x509_ml_fx_chain(const x509_ml_fx_s *f,
+                               size_t leaf,
+                               size_t ca,
+                               size_t root) {
+  int has_ca = ca != X509_FX_NONE;
+  return x509_ml_chain(f->der[leaf],
+                       f->len[leaf],
+                       has_ca ? f->der[ca] : NULL,
+                       has_ca ? f->len[ca] : 0,
+                       f->der[root],
+                       f->len[root]);
+}
+
+#if defined(H___FIO_MLDSA___H)
+/** `x509_ml_cert` defects. The TBS is signed after the TBS defects, so the
+ * defect is the only reason for a rejection. */
+enum {
+  X509_ML_NULL_SPKI = 1 << 0,    /* SPKI AlgorithmIdentifier + NULL */
+  X509_ML_NULL_TBS_ALG = 1 << 1, /* TBS signature AlgorithmIdentifier + NULL */
+  X509_ML_NULL_SIG_ALG = 1 << 2, /* signatureAlgorithm + NULL */
+  X509_ML_SPKI_SHORT = 1 << 3,   /* 1311 byte public key */
+  X509_ML_SPKI_LONG = 1 << 4,    /* 1313 byte public key */
+  X509_ML_SPKI_UNUSED = 1 << 5,  /* public key BIT STRING unused bits = 1 */
+  X509_ML_SIG_SHORT = 1 << 6,    /* 2419 byte signature */
+  X509_ML_SIG_LONG = 1 << 7,     /* 2421 byte signature */
+  X509_ML_SIG_UNUSED = 1 << 8,   /* signature BIT STRING unused bits = 1 */
+  X509_ML_CTX = 1 << 9,          /* signed with a non-empty context */
+  X509_ML_INT_SPKI = 1 << 10,     /* SPKI AlgorithmIdentifier + INTEGER */
+  X509_ML_INT_TBS_ALG = 1 << 11,  /* TBS signature AlgorithmIdentifier + INTEGER */
+  X509_ML_INT_SIG_ALG = 1 << 12,  /* signatureAlgorithm + INTEGER */
+  X509_ML_TRAIL_SPKI = 1 << 13,   /* SPKI AlgorithmIdentifier + NULL, INTEGER */
+  X509_ML_TRAIL_TBS_ALG = 1 << 14, /* TBS signature alg. + NULL, INTEGER */
+  X509_ML_TRAIL_SIG_ALG = 1 << 15, /* signatureAlgorithm + NULL, INTEGER */
+};
+
+/** ML-DSA-44 key pair derived from a seed filled with `fill` + i. */
+typedef struct {
+  uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES];
+  uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES];
+} x509_ml_key_s;
+
+FIO_SFUNC void x509_ml_key(x509_ml_key_s *k, uint8_t fill) {
+  uint8_t seed[FIO_MLDSA44_SEEDBYTES];
+  for (size_t i = 0; i < sizeof(seed); ++i)
+    seed[i] = (uint8_t)(fill + i);
+  FIO_ASSERT(!fio_mldsa44_keypair_derand(k->pk, k->sk, seed),
+             "ML-DSA keypair_derand failed");
+}
+
+/** AlgorithmIdentifier { oid [, params] }: `bad` flags select (in order)
+ * NULL, INTEGER 0 or NULL + a trailing INTEGER 0 parameters. */
+FIO_SFUNC void x509_ml_alg(x509_tb_s *o,
+                           fio_u128 oid,
+                           unsigned bad,
+                           unsigned null_f,
+                           unsigned int_f,
+                           unsigned trail_f) {
+  static const uint8_t p[] = {0x05, 0x00, 0x02, 0x01, 0x00};
+  x509_tb_s a = {0};
+  x509_tb_tlv(&a, 0x06, oid.u8, oid.u8[15]);
+  if (bad & null_f)
+    x509_tb_raw(&a, p, 2);
+  else if (bad & int_f)
+    x509_tb_raw(&a, p + 2, 3);
+  else if (bad & trail_f)
+    x509_tb_raw(&a, p, 5);
+  x509_tb_wrap(o, 0x30, &a);
+}
+
+/** `x509_ml_ext_ku` value: a present Key Usage without bits (03 01 00) */
+#define X509_ML_KU_EMPTY 0x8000
+
+/** Key Usage with all nine bits (decipherOnly lives in the second octet). */
+FIO_SFUNC void x509_ml_ext_ku(x509_tb_s *exts, uint16_t ku) {
+  uint8_t c[3] = {7, (uint8_t)ku, 0x80};
+  x509_tb_s v = {0};
+  if (ku == X509_ML_KU_EMPTY) {
+    c[0] = 0; /* unused bits octet only */
+    x509_tb_tlv(&v, 0x03, c, 1);
+    x509_tb_ext(exts, x509_tb_oid_ku, 3, 1, &v);
+    return;
+  }
+  if (!(ku & 0xFF00)) {
+    x509_tb_ext_ku(exts, (uint8_t)ku);
+    return;
+  }
+  x509_tb_tlv(&v, 0x03, c, 3);
+  x509_tb_ext(exts, x509_tb_oid_ku, 3, 1, &v);
+}
+
+/** Builds an ML-DSA-44-signed v3 certificate into `out` (returns length).
+ * The subject key is ML-DSA-44 (1312 bytes) or Ed25519 (32 bytes). */
+FIO_SFUNC size_t x509_ml_cert(x509_tb_s *out,
+                              const char *subject,
+                              const char *issuer,
+                              const uint8_t *subject_pk,
+                              size_t subject_pk_len,
+                              const uint8_t *issuer_sk,
+                              const x509_tb_s *exts,
+                              unsigned bad) {
+  static const uint8_t ver[] = {0xA0, 0x03, 0x02, 0x01, 0x02};
+  static const uint8_t validity[] = {
+      0x30, 0x1E, 0x17, 0x0D, '2', '0', '0', '1', '0', '1', '0', '0',
+      '0',  '0',  '0',  '0',  'Z', 0x17, 0x0D, '4', '9', '0', '1', '0',
+      '1',  '0',  '0',  '0',  '0', '0',  '0',  'Z'};
+  static uint8_t ctx[1] = {0x78};
+  static uint8_t serial = 0;
+  static x509_tb_s tbs, tmp, cert;
+  uint8_t bits[1 + FIO_MLDSA44_SIGBYTES + 1] = {0};
+  uint8_t sn = (uint8_t)((++serial & 0x7F) | 1);
+  const fio_u128 ml = FIO_X509_OID_ML_DSA_44;
+  size_t n;
+  tbs.n = tmp.n = cert.n = 0;
+
+  x509_tb_raw(&tbs, ver, sizeof(ver));
+  x509_tb_tlv(&tbs, 0x02, &sn, 1);
+  x509_ml_alg(&tbs,
+              ml,
+              bad,
+              X509_ML_NULL_TBS_ALG,
+              X509_ML_INT_TBS_ALG,
+              X509_ML_TRAIL_TBS_ALG);
+  x509_tb_name(&tbs, issuer);
+  x509_tb_raw(&tbs, validity, sizeof(validity));
+  x509_tb_name(&tbs, subject);
+  /* SubjectPublicKeyInfo */
+  x509_ml_alg(&tmp,
+              subject_pk_len == 32 ? FIO_X509_OID_ED25519 : ml,
+              bad,
+              X509_ML_NULL_SPKI,
+              X509_ML_INT_SPKI,
+              X509_ML_TRAIL_SPKI);
+  FIO_ASSERT(subject_pk_len <= FIO_MLDSA44_PUBLICKEYBYTES, "subject key size");
+  bits[0] = (uint8_t)!!(bad & X509_ML_SPKI_UNUSED);
+  FIO_MEMCPY(bits + 1, subject_pk, subject_pk_len);
+  n = 1 + subject_pk_len + !!(bad & X509_ML_SPKI_LONG) -
+      !!(bad & X509_ML_SPKI_SHORT);
+  x509_tb_tlv(&tmp, 0x03, bits, n);
+  x509_tb_wrap(&tbs, 0x30, &tmp);
+  if (exts && exts->n) {
+    tmp.n = 0;
+    x509_tb_wrap(&tmp, 0x30, exts);
+    x509_tb_wrap(&tbs, 0xA3, &tmp);
+  }
+  x509_tb_wrap(&cert, 0x30, &tbs);
+
+  FIO_MEMSET(bits, 0, sizeof(bits));
+  FIO_ASSERT(!fio_mldsa44_sign(
+                 bits + 1,
+                 issuer_sk,
+                 (fio_mldsa_msg_s){
+                     .msg = FIO_UBUF_INFO2(cert.b, cert.n),
+                     .ctx = (bad & X509_ML_CTX) ? FIO_UBUF_INFO2(ctx, 1)
+                                                : FIO_UBUF_INFO0}),
+             "ML-DSA certificate signing failed");
+  if (bad & X509_ML_SIG_UNUSED) {
+    bits[0] = 1;
+    bits[FIO_MLDSA44_SIGBYTES] &= 0xFE; /* the unused bit itself is zero */
+  }
+  n = 1 + FIO_MLDSA44_SIGBYTES + !!(bad & X509_ML_SIG_LONG) -
+      !!(bad & X509_ML_SIG_SHORT);
+  x509_ml_alg(&cert,
+              ml,
+              bad,
+              X509_ML_NULL_SIG_ALG,
+              X509_ML_INT_SIG_ALG,
+              X509_ML_TRAIL_SIG_ALG);
+  x509_tb_tlv(&cert, 0x03, bits, n);
+  out->n = 0;
+  x509_tb_wrap(out, 0x30, &cert);
+  return out->n;
+}
+/** A signature / chain check whose scratch is held by the calling thread. */
+typedef struct {
+  const fio_x509_cert_s *leaf, *ca;
+  const x509_ml_fx_s *fixtures;
+  unsigned started, done;
+  int result;
+} x509_ml_pool_s;
+
+FIO_SFUNC void *x509_ml_pool_worker(void *arg) {
+  x509_ml_pool_s *o = (x509_ml_pool_s *)arg;
+  fio_atomic_or(&o->started, 1);
+  o->result = o->fixtures
+                  ? x509_ml_fx_chain(o->fixtures,
+                                     X509_FX_ML,
+                                     X509_FX_MLCA,
+                                     X509_FX_MLCA)
+                  : fio_x509_verify_signature(o->leaf, o->ca);
+  fio_atomic_or(&o->done, 1);
+  return NULL;
+}
+
+FIO_SFUNC int x509_ml_pool_run(x509_ml_pool_s o) {
+  fio___mldsa_scratch_u *held[4];
+  for (size_t i = 0; i < 4; ++i)
+    FIO_ASSERT((held[i] = fio___mldsa_scratch_try()), "pool slot %zu", i);
+  FIO_ASSERT(!fio___mldsa_scratch_try(), "pool must be exhausted");
+  fio_thread_t thread;
+  FIO_ASSERT(!fio_thread_create(&thread, x509_ml_pool_worker, &o),
+             "X.509 pool worker");
+  while (!fio_atomic_add(&o.started, 0))
+    fio_thread_yield();
+  int64_t until = fio_time_milli() + 10;
+  while (!fio_atomic_add(&o.done, 0) && fio_time_milli() < until)
+    fio_thread_yield();
+  unsigned early = fio_atomic_add(&o.done, 0);
+  for (size_t i = 0; i < 4; ++i)
+    FIO_ASSERT(!fio___mldsa_scratch_free(held[i]), "pool release");
+  FIO_ASSERT(!fio_thread_join(&thread), "X.509 pool worker join");
+  FIO_ASSERT(!early, "ML-DSA X.509 operation must wait for scratch");
+  return o.result;
+}
+#endif /* H___FIO_MLDSA___H */
+
+/** OpenSSL fixtures: parse in both builds; verify only with ML-DSA support. */
+FIO_SFUNC void FIO_NAME_TEST(stl, x509_mldsa_fixtures)(void) {
+  static x509_ml_fx_s f;
+  const fio_x509_cert_s *c = f.c;
+  x509_ml_fx_load(&f);
+
+  /* the ECDSA parts do not depend on the feature */
+  FIO_ASSERT(c[X509_FX_P256CA].key_algo == FIO_X509_KEY_ECDSA_P256 &&
+                 c[X509_FX_P256_BY_ML].key_algo == FIO_X509_KEY_ECDSA_P256 &&
+                 c[X509_FX_ML_BY_P256].signature_algo ==
+                     FIO_X509_SIGNATURE_ECDSA_SHA256,
+             "ML-DSA fixtures: ECDSA fields");
+  FIO_ASSERT(!fio_x509_verify_signature(c + X509_FX_P256CA, c + X509_FX_P256CA),
+             "ML-DSA fixtures: P-256 root self-signature should verify");
+
+#if defined(H___FIO_MLDSA___H)
+  {
+    x509_ml_key_s k;
+    x509_ml_key(&k, 0x00); /* OpenSSL CA: seed 00..1f */
+    FIO_ASSERT(c[X509_FX_MLCA].key_algo == FIO_X509_KEY_MLDSA44 &&
+                   c[X509_FX_MLCA].pubkey.mldsa44.key.len == sizeof(k.pk) &&
+                   !FIO_MEMCMP(c[X509_FX_MLCA].pubkey.mldsa44.key.buf,
+                               k.pk,
+                               sizeof(k.pk)),
+               "ML-DSA CA: SPKI should equal the seed-derived public key");
+    x509_ml_key(&k, 0x20); /* OpenSSL leaf: seed 20..3f */
+    for (size_t i = X509_FX_ML; i <= X509_FX_ML_BY_P256; i += 2)
+      FIO_ASSERT(c[i].key_algo == FIO_X509_KEY_MLDSA44 &&
+                     c[i].pubkey.mldsa44.key.len == sizeof(k.pk) &&
+                     !FIO_MEMCMP(c[i].pubkey.mldsa44.key.buf,
+                                 k.pk,
+                                 sizeof(k.pk)),
+                 "ML-DSA leaf %zu: SPKI should equal the seed-derived key",
+                 i);
+  }
+  for (size_t i = 0; i < X509_FX_COUNT; ++i) {
+    int ml_signed = (i == X509_FX_MLCA || i == X509_FX_ML ||
+                     i == X509_FX_P256_BY_ML);
+    FIO_ASSERT(!ml_signed ||
+                   (c[i].signature_algo == FIO_X509_SIGNATURE_MLDSA44 &&
+                    c[i].signature.len == FIO_MLDSA44_SIGBYTES),
+               "ML-DSA fixture %zu: signature algorithm / length",
+               i);
+  }
+  FIO_ASSERT(c[X509_FX_MLCA].has_key_usage &&
+                 c[X509_FX_MLCA].key_usage ==
+                     (FIO_X509_KU_KEY_CERT_SIGN | FIO_X509_KU_CRL_SIGN),
+             "ML-DSA CA: key usage");
+
+  /* signatures: right issuer verifies, any other key fails */
+  FIO_ASSERT(!fio_x509_verify_signature(c + X509_FX_MLCA, c + X509_FX_MLCA) &&
+                 !fio_x509_verify_signature(c + X509_FX_ML, c + X509_FX_MLCA) &&
+                 !fio_x509_verify_signature(c + X509_FX_P256_BY_ML,
+                                            c + X509_FX_MLCA) &&
+                 !fio_x509_verify_signature(c + X509_FX_ML_BY_P256,
+                                            c + X509_FX_P256CA),
+             "ML-DSA fixtures: signature verification failed");
+  FIO_ASSERT(fio_x509_verify_signature(c + X509_FX_ML, c + X509_FX_ML) &&
+                 fio_x509_verify_signature(c + X509_FX_ML, c + X509_FX_P256CA) &&
+                 fio_x509_verify_signature(c + X509_FX_ML_BY_P256,
+                                           c + X509_FX_MLCA) &&
+                 fio_x509_verify_signature(c + X509_FX_P256_BY_ML,
+                                           c + X509_FX_P256CA),
+             "ML-DSA fixtures: a wrong issuer key should fail");
+
+  /* chains: ML-DSA only, ECDSA CA -> ML-DSA leaf, ML-DSA CA -> ECDSA leaf */
+  FIO_ASSERT(x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_MLCA, X509_FX_MLCA) ==
+                     FIO_X509_OK &&
+                 x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_NONE, X509_FX_MLCA) == FIO_X509_OK &&
+                 x509_ml_fx_chain(&f, X509_FX_ML_BY_P256,
+                               X509_FX_P256CA,
+                               X509_FX_P256CA) == FIO_X509_OK &&
+                 x509_ml_fx_chain(&f, X509_FX_P256_BY_ML,
+                               X509_FX_MLCA,
+                               X509_FX_MLCA) == FIO_X509_OK,
+             "ML-DSA fixtures: chains should verify");
+  FIO_ASSERT(x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_MLCA, X509_FX_P256CA) ==
+                     FIO_X509_ERR_NO_TRUST_ANCHOR &&
+                 x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_NONE, X509_FX_P256CA) ==
+                     FIO_X509_ERR_NO_TRUST_ANCHOR,
+             "ML-DSA fixtures: foreign trust anchor should fail");
+
+  /* tampering: signature byte, public key byte inside the TBS */
+  {
+    static uint8_t t[6144];
+    size_t n = f.len[X509_FX_ML];
+    fio_x509_cert_s tc;
+    FIO_MEMCPY(t, f.der[X509_FX_ML], n);
+    t[n - 1] ^= 1;
+    FIO_ASSERT(x509_ml_chain(t, n, NULL, 0, f.der[X509_FX_MLCA],
+                             f.len[X509_FX_MLCA]) == FIO_X509_ERR_SIGNATURE,
+               "ML-DSA: tampered signature should fail");
+    FIO_MEMCPY(t, f.der[X509_FX_ML], n);
+    t[c[X509_FX_ML].pubkey.mldsa44.key.buf - f.der[X509_FX_ML] + 100] ^= 1;
+    FIO_ASSERT(!fio_x509_parse(&tc, t, n) &&
+                   x509_ml_chain(t, n, NULL, 0, f.der[X509_FX_MLCA],
+                                 f.len[X509_FX_MLCA]) ==
+                       FIO_X509_ERR_SIGNATURE,
+               "ML-DSA: tampered TBS should fail");
+  }
+
+  /* struct level: no cross-family use, exact key length, fail closed */
+  {
+    fio_x509_cert_s leaf = c[X509_FX_ML], ca = c[X509_FX_MLCA];
+    leaf.signature_algo = FIO_X509_SIGNATURE_ED25519;
+    FIO_ASSERT(fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA key must not verify an Ed25519 signature algorithm");
+    leaf = c[X509_FX_ML];
+    ca.key_algo = FIO_X509_KEY_ED25519;
+    ca.pubkey.ed25519.key.len = 32;
+    FIO_ASSERT(fio_x509_verify_signature(&leaf, &ca),
+               "Ed25519 key must not verify an ML-DSA signature");
+    ca = c[X509_FX_MLCA];
+    ca.pubkey.mldsa44.key.len = FIO_MLDSA44_PUBLICKEYBYTES - 1;
+    FIO_ASSERT(fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA: short issuer key should fail");
+    ca = c[X509_FX_MLCA];
+    FIO_ASSERT(!x509_ml_pool_run((x509_ml_pool_s){.leaf = &leaf, .ca = &ca}),
+               "ML-DSA: contended signature verification resumes");
+    FIO_ASSERT(!fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA: verify after pool release");
+    FIO_ASSERT(x509_ml_pool_run((x509_ml_pool_s){.fixtures = &f}) == FIO_X509_OK,
+               "ML-DSA chain: contended verification resumes");
+    FIO_ASSERT(x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_MLCA, X509_FX_MLCA) ==
+                   FIO_X509_OK,
+               "ML-DSA chain: should verify after pool release");
+    /* signature length is exact (2419 / 2421 bytes, same buffer) */
+    leaf.signature.len = FIO_MLDSA44_SIGBYTES - 1;
+    FIO_ASSERT(fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA: 2419 byte signature should fail");
+    leaf.signature.len = FIO_MLDSA44_SIGBYTES + 1;
+    FIO_ASSERT(fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA: 2421 byte signature should fail");
+    leaf.signature.len = FIO_MLDSA44_SIGBYTES;
+    FIO_ASSERT(!fio_x509_verify_signature(&leaf, &ca),
+               "ML-DSA: 2420 byte signature control");
+  }
+
+  /* our signer with the OpenSSL CA's (seed-derived) key -> OpenSSL CA root */
+  {
+    static x509_tb_s leaf, exts;
+    x509_ml_key_s ca, sub;
+    x509_ml_key(&ca, 0x00);
+    x509_ml_key(&sub, 0x60);
+    x509_tb_leaf_exts(&exts, "localhost");
+    x509_ml_cert(&leaf,
+                 "localhost",
+                 "ML-DSA-44 Test CA",
+                 sub.pk,
+                 sizeof(sub.pk),
+                 ca.sk,
+                 &exts,
+                 0);
+    FIO_ASSERT(x509_ml_chain(leaf.b, leaf.n, NULL, 0, f.der[X509_FX_MLCA],
+                             f.len[X509_FX_MLCA]) == FIO_X509_OK,
+               "ML-DSA: our leaf under the OpenSSL CA should verify");
+  }
+#else
+  /* ML-DSA disabled: keys and ML-DSA signature algorithms are UNKNOWN */
+  FIO_ASSERT(c[X509_FX_MLCA].key_algo == FIO_X509_KEY_UNKNOWN &&
+                 c[X509_FX_ML].key_algo == FIO_X509_KEY_UNKNOWN &&
+                 c[X509_FX_ML_BY_P256].key_algo == FIO_X509_KEY_UNKNOWN &&
+                 c[X509_FX_MLCA].signature_algo ==
+                     FIO_X509_SIGNATURE_UNKNOWN &&
+                 c[X509_FX_ML].signature_algo == FIO_X509_SIGNATURE_UNKNOWN &&
+                 c[X509_FX_P256_BY_ML].signature_algo ==
+                     FIO_X509_SIGNATURE_UNKNOWN,
+             "ML-DSA disabled: algorithms should be UNKNOWN");
+  FIO_ASSERT(fio_x509_verify_signature(c + X509_FX_ML, c + X509_FX_MLCA) &&
+                 x509_ml_fx_chain(&f, X509_FX_ML, X509_FX_MLCA, X509_FX_MLCA) ==
+                     FIO_X509_ERR_SIGNATURE &&
+                 x509_ml_fx_chain(&f, X509_FX_P256_BY_ML,
+                               X509_FX_MLCA,
+                               X509_FX_MLCA) == FIO_X509_ERR_SIGNATURE,
+             "ML-DSA disabled: ML-DSA signatures should not verify");
+  /* only ECDSA signatures in this chain: it validates, but the leaf key is
+   * UNKNOWN (unusable for TLS), as with any unsupported key algorithm */
+  FIO_ASSERT(x509_ml_fx_chain(&f, X509_FX_ML_BY_P256,
+                           X509_FX_P256CA,
+                           X509_FX_P256CA) == FIO_X509_OK,
+             "ML-DSA disabled: ECDSA-signed chain with an UNKNOWN leaf key");
+#endif
+}
+
+#if defined(H___FIO_MLDSA___H)
+/** Malformed ML-DSA encodings (RFC 9881 Sections 2 - 4), re-signed. */
+FIO_SFUNC void FIO_NAME_TEST(stl, x509_mldsa_malformed)(void) {
+  static x509_tb_s root, leaf, exts;
+  static x509_ml_key_s rk, lk;
+  static const struct {
+    unsigned bad;
+    int parses; /* 1: parses but must not verify (0 == control) */
+    const char *name;
+  } t[] = {
+      {0, 1, "control"},
+      {X509_ML_NULL_SPKI, 0, "SPKI NULL parameters"},
+      {X509_ML_SPKI_SHORT, 0, "1311 byte public key"},
+      {X509_ML_SPKI_LONG, 0, "1313 byte public key"},
+      {X509_ML_SPKI_UNUSED, 0, "public key unused bits"},
+      {X509_ML_NULL_TBS_ALG, 0, "TBS signature NULL parameters"},
+      {X509_ML_NULL_SIG_ALG, 0, "signatureAlgorithm NULL parameters"},
+      {X509_ML_NULL_TBS_ALG | X509_ML_NULL_SIG_ALG, 1, "both NULL parameters"},
+      {X509_ML_SIG_SHORT, 0, "2419 byte signature"},
+      {X509_ML_SIG_LONG, 0, "2421 byte signature"},
+      {X509_ML_SIG_UNUSED, 0, "signature unused bits"},
+      {X509_ML_CTX, 1, "non-empty context string"},
+      {X509_ML_INT_SPKI, 0, "SPKI INTEGER parameters"},
+      {X509_ML_TRAIL_SPKI, 0, "SPKI trailing AlgorithmIdentifier element"},
+      {X509_ML_INT_TBS_ALG | X509_ML_INT_SIG_ALG, 1, "both INTEGER parameters"},
+      {X509_ML_TRAIL_TBS_ALG | X509_ML_TRAIL_SIG_ALG, 1, "both trailing elements"},
+      {X509_ML_INT_TBS_ALG, 0, "TBS signature INTEGER parameters only"},
+      {X509_ML_TRAIL_SIG_ALG, 0, "signatureAlgorithm trailing element only"},
+      {X509_ML_NULL_TBS_ALG | X509_ML_INT_SIG_ALG, 0, "NULL / INTEGER mismatch"},
+  };
+  x509_ml_key(&rk, 0x40);
+  x509_ml_key(&lk, 0x60);
+  x509_tb_ca_exts(&exts, -1);
+  x509_ml_cert(&root, "ML Root", "ML Root", rk.pk, sizeof(rk.pk), rk.sk, &exts, 0);
+  x509_tb_leaf_exts(&exts, "localhost");
+  for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); ++i) {
+    fio_x509_cert_s c;
+    x509_ml_cert(&leaf,
+                 "localhost",
+                 "ML Root",
+                 lk.pk,
+                 sizeof(lk.pk),
+                 rk.sk,
+                 &exts,
+                 t[i].bad);
+    int r = x509_ml_chain(leaf.b, leaf.n, root.b, root.n, root.b, root.n);
+    FIO_ASSERT((fio_x509_parse(&c, leaf.b, leaf.n) == 0) == t[i].parses,
+               "ML-DSA malformed (%s): parse result",
+               t[i].name);
+    FIO_ASSERT(r == (!t[i].bad      ? FIO_X509_OK
+                     : t[i].parses ? FIO_X509_ERR_SIGNATURE
+                                   : FIO_X509_ERR_PARSE),
+               "ML-DSA malformed (%s): chain result %d",
+               t[i].name,
+               r);
+    FIO_ASSERT(!t[i].parses || !t[i].bad || t[i].bad == X509_ML_CTX ||
+                   c.signature_algo == FIO_X509_SIGNATURE_UNKNOWN,
+               "ML-DSA malformed (%s): parameters must be UNKNOWN",
+               t[i].name);
+  }
+}
+
+/** RFC 9881 Section 5 key usage profile, leaf and CA. */
+FIO_SFUNC void FIO_NAME_TEST(stl, x509_mldsa_key_usage)(void) {
+  static x509_tb_s root, leaf, exts;
+  static x509_ml_key_s rk, lk;
+  static const uint8_t ed_pk[32] = {0x5A};
+  static const struct {
+    uint16_t ku; /* 0: no Key Usage extension, X509_ML_KU_EMPTY: no bits */
+    uint8_t ed25519;
+    uint8_t ok;
+  } t[] = {
+      {0, 0, 1},
+      {FIO_X509_KU_DIGITAL_SIGNATURE, 0, 1},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_NON_REPUDIATION, 0, 1},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_KEY_ENCIPHERMENT, 0, 0},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_DATA_ENCIPHERMENT, 0, 0},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_KEY_AGREEMENT, 0, 0},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_ENCIPHER_ONLY, 0, 0},
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_DECIPHER_ONLY, 0, 0},
+      /* the profile is ML-DSA specific: an Ed25519 leaf is not restricted */
+      {FIO_X509_KU_DIGITAL_SIGNATURE | FIO_X509_KU_KEY_ENCIPHERMENT, 1, 1},
+      /* present but empty: no signing bit (and no digitalSignature) */
+      {X509_ML_KU_EMPTY, 0, 0},
+      {X509_ML_KU_EMPTY, 1, 0},
+  };
+  static const struct {
+    uint16_t ku;
+    int r;
+  } ca[] = {
+      {FIO_X509_KU_KEY_CERT_SIGN, FIO_X509_OK},
+      {FIO_X509_KU_KEY_CERT_SIGN | FIO_X509_KU_CRL_SIGN |
+           FIO_X509_KU_NON_REPUDIATION,
+       FIO_X509_OK},
+      {FIO_X509_KU_KEY_CERT_SIGN | FIO_X509_KU_KEY_ENCIPHERMENT,
+       FIO_X509_ERR_KEY_USAGE},
+      {FIO_X509_KU_KEY_CERT_SIGN | FIO_X509_KU_DECIPHER_ONLY,
+       FIO_X509_ERR_KEY_USAGE},
+      {X509_ML_KU_EMPTY, FIO_X509_ERR_KEY_USAGE},
+  };
+  x509_ml_key(&rk, 0x40);
+  x509_ml_key(&lk, 0x60);
+  x509_tb_ca_exts(&exts, -1);
+  x509_ml_cert(&root, "ML Root", "ML Root", rk.pk, sizeof(rk.pk), rk.sk, &exts, 0);
+  for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); ++i) {
+    exts.n = 0;
+    if (t[i].ku)
+      x509_ml_ext_ku(&exts, t[i].ku);
+    x509_tb_ext_eku(&exts, 1);
+    x509_tb_ext_san(&exts, "localhost");
+    x509_ml_cert(&leaf,
+                 "localhost",
+                 "ML Root",
+                 t[i].ed25519 ? ed_pk : lk.pk,
+                 t[i].ed25519 ? sizeof(ed_pk) : sizeof(lk.pk),
+                 rk.sk,
+                 &exts,
+                 0);
+    int r = x509_ml_chain(leaf.b, leaf.n, root.b, root.n, root.b, root.n);
+    FIO_ASSERT(r == (t[i].ok ? FIO_X509_OK : FIO_X509_ERR_KEY_USAGE),
+               "ML-DSA leaf KU 0x%04X (ed25519 %d): chain result %d",
+               (unsigned)t[i].ku,
+               (int)t[i].ed25519,
+               r);
+  }
+  x509_tb_leaf_exts(&exts, "localhost"); /* digitalSignature */
+  x509_ml_cert(&leaf, "localhost", "ML Root", lk.pk, sizeof(lk.pk), rk.sk, &exts, 0);
+  for (size_t i = 0; i < sizeof(ca) / sizeof(ca[0]); ++i) {
+    static x509_tb_s ca_exts;
+    ca_exts.n = 0;
+    x509_tb_ext_bc(&ca_exts, 1, -1);
+    x509_ml_ext_ku(&ca_exts, ca[i].ku);
+    x509_ml_cert(&root,
+                 "ML Root",
+                 "ML Root",
+                 rk.pk,
+                 sizeof(rk.pk),
+                 rk.sk,
+                 &ca_exts,
+                 0);
+    int r = x509_ml_chain(leaf.b, leaf.n, root.b, root.n, root.b, root.n);
+    FIO_ASSERT(r == ca[i].r,
+               "ML-DSA CA KU 0x%04X: chain result %d",
+               (unsigned)ca[i].ku,
+               r);
+  }
+  /* the profile itself: present + empty fails only for ML-DSA keys */
+  {
+    fio_x509_cert_s k = {0};
+    k.key_algo = FIO_X509_KEY_MLDSA44;
+    FIO_ASSERT(fio___x509_ku_alg_ok(&k), "ML-DSA KU absent should pass");
+    k.has_key_usage = 1;
+    FIO_ASSERT(!fio___x509_ku_alg_ok(&k), "ML-DSA KU present + empty");
+    k.key_usage = FIO_X509_KU_CRL_SIGN;
+    FIO_ASSERT(fio___x509_ku_alg_ok(&k), "ML-DSA KU cRLSign alone");
+    k.key_usage = FIO_X509_KU_CRL_SIGN | FIO_X509_KU_KEY_AGREEMENT;
+    FIO_ASSERT(!fio___x509_ku_alg_ok(&k), "ML-DSA KU keyAgreement");
+    k.key_usage = 0;
+    k.key_algo = FIO_X509_KEY_ED25519;
+    FIO_ASSERT(fio___x509_ku_alg_ok(&k), "Ed25519 KU present + empty");
+  }
+}
+#endif /* H___FIO_MLDSA___H */
+
+#if defined(HAVE_OPENSSL) && defined(H___FIO_MLDSA___H)
+#include <openssl/crypto.h>
+#include <openssl/x509.h>
+
+/** OpenSSL verifies certificates signed by fio_mldsa44_sign (run-time probe:
+ * skipped when this OpenSSL cannot decode an ML-DSA-44 key). */
+FIO_SFUNC void FIO_NAME_TEST(stl, x509_mldsa_openssl)(void) {
+  static uint8_t der[6144];
+  static x509_tb_s root, leaf, exts;
+  static x509_ml_key_s rk, lk;
+  size_t n = x509_ml_der(der, sizeof(der), NULL, fio___test_mldsa_mlca_lines);
+  const unsigned char *p = der;
+  X509 *ref = d2i_X509(NULL, &p, (long)n);
+  if (!ref || !X509_get0_pubkey(ref)) {
+    fprintf(stderr,
+            "    (skipped: %s has no ML-DSA-44 support)\n",
+            OpenSSL_version(OPENSSL_VERSION));
+    X509_free(ref);
+    return;
+  }
+  x509_ml_key(&rk, 0x40);
+  x509_ml_key(&lk, 0x60);
+  x509_tb_ca_exts(&exts, -1);
+  x509_ml_cert(&root, "ML Root", "ML Root", rk.pk, sizeof(rk.pk), rk.sk, &exts, 0);
+  x509_tb_leaf_exts(&exts, "localhost");
+  x509_ml_cert(&leaf, "localhost", "ML Root", lk.pk, sizeof(lk.pk), rk.sk, &exts, 0);
+  p = root.b;
+  X509 *xr = d2i_X509(NULL, &p, (long)root.n);
+  p = leaf.b;
+  X509 *xl = d2i_X509(NULL, &p, (long)leaf.n);
+  FIO_ASSERT(xr && xl && X509_get0_pubkey(xr) && X509_get0_pubkey(xl),
+             "OpenSSL failed to decode our ML-DSA certificates");
+  FIO_ASSERT(X509_verify(xr, X509_get0_pubkey(xr)) == 1 &&
+                 X509_verify(xl, X509_get0_pubkey(xr)) == 1,
+             "OpenSSL rejected our ML-DSA certificate signatures");
+  FIO_ASSERT(X509_verify(xl, X509_get0_pubkey(ref)) != 1,
+             "OpenSSL control: a wrong ML-DSA key should fail");
+  X509_free(xl);
+  leaf.b[leaf.n - 1] ^= 1;
+  p = leaf.b;
+  xl = d2i_X509(NULL, &p, (long)leaf.n);
+  FIO_ASSERT(xl && X509_verify(xl, X509_get0_pubkey(xr)) != 1,
+             "OpenSSL control: a tampered ML-DSA signature should fail");
+  X509_free(xl);
+  X509_free(xr);
+  X509_free(ref);
+}
+#endif
+
+/* *****************************************************************************
 Main
 ***************************************************************************** */
 
@@ -1636,5 +2334,13 @@ int main(void) {
   FIO_NAME_TEST(stl, x509_generation_dates)();
   FIO_NAME_TEST(stl, x509_new_oids)();
   FIO_NAME_TEST(stl, x509_compressed_ec)();
+  FIO_NAME_TEST(stl, x509_mldsa_fixtures)();
+#if defined(H___FIO_MLDSA___H)
+  FIO_NAME_TEST(stl, x509_mldsa_malformed)();
+  FIO_NAME_TEST(stl, x509_mldsa_key_usage)();
+#endif
+#if defined(HAVE_OPENSSL) && defined(H___FIO_MLDSA___H)
+  FIO_NAME_TEST(stl, x509_mldsa_openssl)();
+#endif
   return 0;
 }

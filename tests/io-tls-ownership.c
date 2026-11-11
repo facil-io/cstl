@@ -307,7 +307,7 @@ static void test_ownership(const char *name,
     fio_io_listen_stop(T_listener);
   if (T_listener_nodup)
     fio_io_listen_stop(T_listener_nodup);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   /* `server_cfg`, `nodup_cfg` and `T_client_cfg` were owned (freed) by
    * `fio_io_listen` / `fio_io_connect`. */
 
@@ -317,7 +317,7 @@ static void test_ownership(const char *name,
   t_check_and_release(name, "listener", T_ctx_server);
   t_check_and_release(name, "client", T_ctx_client);
   t_check_and_release(name, "dup-failure listener", T_ctx_nodup);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fprintf(stderr,
           "* %s: attach owns TLS context (accept dup, listener stop, connect "
           "promotion, attach failure, queued start, dup failure): OK\n",

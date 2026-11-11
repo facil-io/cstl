@@ -349,7 +349,7 @@ attacker-controlled and RFC 5280 requires exact match.
 /** Build OID value from element. Build ONCE per element, then test
     against any number of constants. Invalid/oversized -> all 0xFF (never
     matches a valid value: byte 15 would be 0xFF, not <= 15). */
-FIO_IFUNC fio_u128 fio___der_oid_value(const fio_der_element_s *elem) {
+FIO_IFUNC fio_u128 fio_der_oid_value(const fio_der_element_s *elem) {
   fio_u128 r;
   if (!elem || elem->len > 15) {
     r.u64[0] = r.u64[1] = ~(uint64_t)0;
@@ -364,7 +364,7 @@ FIO_IFUNC fio_u128 fio___der_oid_value(const fio_der_element_s *elem) {
 
 /** Exact compare: two u64 lane ==. No len field, no memcmp, no call.
     Endianness-agnostic (both sides built from identical byte layouts). */
-FIO_IFUNC int fio___der_oid_eq(fio_u128 a, fio_u128 b) {
+FIO_IFUNC int fio_der_oid_eq(fio_u128 a, fio_u128 b) {
   return a.u64[0] == b.u64[0] && a.u64[1] == b.u64[1];
 }
 
@@ -895,16 +895,16 @@ SFUNC size_t fio_der_encode_integer(uint8_t *buf,
 SFUNC size_t fio_der_encode_integer_small(uint8_t *buf, uint64_t value);
 
 /**
- * Encode an ASN.1 OID TLV from an OID value (internal).
+ * Encode an ASN.1 OID TLV from an OID value.
  *
  * The OID value holds the DER content bytes in bytes 0-14 and the content
- * length in byte 15 (see fio___der_oid_value). No dot-string parsing.
+ * length in byte 15 (see fio_der_oid_value). No dot-string parsing.
  *
  * @param buf Output buffer (can be NULL to calculate length only)
  * @param oid OID value (fio_u128, length folded into byte 15)
  * @return Number of bytes written/needed, or 0 on error
  */
-SFUNC size_t fio___der_encode_oid(uint8_t *buf, fio_u128 oid);
+SFUNC size_t fio_der_encode_oid(uint8_t *buf, fio_u128 oid);
 
 /**
  * Encode an ASN.1 UTF8String.
@@ -1114,7 +1114,7 @@ SFUNC size_t fio_der_encode_integer_small(uint8_t *buf, uint64_t value) {
 }
 
 /** Encode ASN.1 OID TLV from an OID value (internal) */
-SFUNC size_t fio___der_encode_oid(uint8_t *buf, fio_u128 oid) {
+SFUNC size_t fio_der_encode_oid(uint8_t *buf, fio_u128 oid) {
   size_t content_len = oid.u8[15];
   if (content_len > 15)
     return 0; /* invalid OID value (e.g., the all-0xFF never-match value) */

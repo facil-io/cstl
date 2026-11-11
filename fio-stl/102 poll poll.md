@@ -19,12 +19,11 @@ The public API is documented in [`102 poll api.md`](./102%20poll%20api.md). This
 ```c
 struct fio_poll_s {
   fio_poll_settings_s settings;
-  fio___poll_map_s map;
-  FIO___LOCK_TYPE lock;
+  /* internal */
 };
 ```
 
-The poll backend keeps monitored descriptors in an internal imap (`fio___poll_map_s`) and snapshots its armed flags before each `poll()` call. Descriptors added or re-armed during `fio_poll_review` update the retained map directly; surviving one-shot flags are restored when the call returns.
+The poll backend keeps monitored descriptors in an internal index map and snapshots its armed flags before each `poll()` call. Descriptors added or re-armed during `fio_poll_review` update the retained map directly; surviving one-shot flags are restored when the call returns.
 
 `fio_poll_forget` removes the descriptor from the retained map. Each new registration has a generation token, preventing surviving snapshot flags from being restored even if the same numeric descriptor is re-registered during dispatch. It is not a cancellation guarantee: an event already returned by an in-flight `poll()` call may still be dispatched. This matches the epoll/kqueue backends, whose in-hand event lists always dispatch. As on every backend, `udata` lifetime during dispatch is the caller's responsibility (the facil.io IO layer only forgets from the reactor thread, never concurrently with a review).
 

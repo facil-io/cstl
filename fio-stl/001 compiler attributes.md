@@ -52,7 +52,6 @@ Defined in [`./000 core.h`](./000%20core.h) and used throughout the library.
 - **`FIO_DESTRUCTOR(fname)`** — runs after `main` on GCC/Clang; on MSVC it is implemented as a constructor that registers `atexit(fname)`.
 - **`FIO_LIKELY(cond)`** / **`FIO_UNLIKELY(cond)`** — branch-prediction hints. No-op on unknown compilers.
 - **`FIO_PREFETCH(ptr)`** / **`FIO_PREFETCH_W(ptr)`** / **`FIO_PREFETCH_NT(ptr)`** — cache prefetch hints for read, write-exclusive, and non-temporal streaming access.
-- **`FIO___PRINTF_STYLE(string_index, check_index)`** — tells the compiler to check `printf`-style format arguments. Empty on pure MSVC; uses the MinGW/Cygwin format attribute on those compilers; otherwise uses the GCC/Clang `printf` format attribute.
 
 ## Variable and type attributes
 
@@ -80,7 +79,7 @@ Defined in [`./000 core.h`](./000%20core.h).
 - **`FIO_NAME(prefix, postfix)`** → `prefix_postfix`.
 - **`FIO_NAME2(prefix, postfix)`** → `prefix2postfix` (for conversion functions).
 - **`FIO_NAME_BL(prefix, postfix)`** → `prefix_is_postfix` (for boolean tests).
-- **`FIO_NAME_TEST(prefix, postfix)`** → internal test-function name (`fio___test_prefix_postfix`).
+- **`FIO_NAME_TEST(prefix, postfix)`** → test-function name for `prefix_postfix` (used by the library's test suite).
 
 ## Pointer math
 
@@ -122,7 +121,6 @@ facil.io headers are designed to be included more than once to generate code. [`
 - **`SFUNC_`** / **`IFUNC_`** — internal linkage selectors. On the first include they become `FIO_SFUNC`/`FIO_IFUNC` unless `FIO_EXTERN` is defined, in which case they are empty.
 - **`SFUNC`** / **`IFUNC`** — public aliases for the current linkage selectors.
 - **`FIO_EXTERN`** — define before including a module to emit non-static declarations and inline functions.
-- **`FIO___RECURSIVE_INCLUDE`** — internal flag. Setting it to `99` before a recursive `#include` preserves the original `SFUNC`/`IFUNC` linkage instead of forcing it back to `static`.
 
 ## Compiler memory barriers
 
@@ -139,11 +137,6 @@ Defined in [`./000 core.h`](./000%20core.h); see [`./001 atomics and locks.md`](
 - **`FIO_THREAD_WAIT(nano_sec)`** — sleep for about `nano_sec` nanoseconds (`Sleep` on Windows, `nanosleep` on POSIX).
 - **`FIO_THREAD_YIELD()`** — yield the CPU (`pause`/`yield` instruction or `sched_yield`).
 - **`FIO_THREAD_RESCHEDULE()`** — short sleep via `FIO_THREAD_WAIT(4)`.
-
-## Address-sanitizer scaffolding
-
-- **`FIO___ASAN_DETECTED`** — set when AddressSanitizer is active.
-- **`FIO___ASAN_AVOID`** — expands to `no_sanitize_address` when ASan is detected; otherwise empty.
 
 ## Loop helpers
 

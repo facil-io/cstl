@@ -138,6 +138,7 @@ FIO_CRYPTO            Poor-man's Cryptographic Elements
 #undef FIO_ED25519
 #undef FIO_HKDF
 #undef FIO_LYRA2
+#undef FIO_MLDSA
 #undef FIO_MLKEM
 #undef FIO_OTP
 #undef FIO_P256
@@ -159,6 +160,7 @@ FIO_CRYPTO            Poor-man's Cryptographic Elements
 #define FIO_ED25519
 #define FIO_HKDF
 #define FIO_LYRA2
+#define FIO_MLDSA
 #define FIO_MLKEM
 #define FIO_OTP
 #define FIO_P256
@@ -462,6 +464,14 @@ FIO_MAP Ordering & Naming Shortcut
 #undef FIO_ED25519
 #define FIO_SHA3
 #define FIO_ED25519
+#endif
+
+/* ML-DSA: standalone selection pulls only SHAKE and the RNG (not FIO_CRYPTO) */
+#if defined(FIO_MLDSA)
+#undef FIO_SHA3
+#undef FIO_RAND
+#define FIO_SHA3
+#define FIO_RAND
 #endif
 
 #if defined(FIO_CHACHA) || defined(FIO_SHA1) || defined(FIO_SHA2) ||           \

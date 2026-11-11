@@ -76,20 +76,6 @@ void *fio_memcpy2047x(void *restrict dest, const void *restrict src, size_t len)
 void *fio_memcpy4095x(void *restrict dest, const void *restrict src, size_t len);
 ```
 
-### Internal unsafe helpers
-
-Two internal helpers back the tail functions. They assume the regions do not overlap and perform no validation.
-
-```c
-void *fio___memcpy_unsafe_63x(void *restrict dest, const void *restrict src, size_t len);
-void *fio___memcpy_unsafe_x (void *restrict dest, const void *restrict src, size_t len);
-```
-
-- `fio___memcpy_unsafe_63x` is optimized for lengths up to 63 bytes.
-- `fio___memcpy_unsafe_x` handles arbitrary lengths, copying 128-byte blocks (or 256-byte blocks when `FIO_LIMIT_INTRINSIC_BUFFER` is `0`) and finishing with a 64-byte tail.
-
-These are `static`/`static inline` helpers; do not use them directly unless you are implementing a higher-level routine and have already checked the inputs.
-
 ## Unaligned Buffer Accessors
 
 Read and write integers from byte buffers that may not be naturally aligned. The suffix controls byte order:
@@ -187,6 +173,94 @@ FIO_MEM_REALLOC_IS_SAFE_
 ```
 
 They normally mirror the non-underscore versions. When `FIO_MALLOC_TMP_USE_SYSTEM` is set they are forced to the system `realloc`/`free` for that cycle only, while the non-underscore macros keep their outer meaning.
+
+## System Page Allocation (Draft)
+
+Allocates whole memory pages directly from the system. Use it for large, long-lived buffers or to back a custom allocator. For small objects, use the memory allocator instead.
+
+Available with `#include "fio-stl/include.h"`; no module selector is required.
+
+### Configuration
+
+```c
+#define FIO_MEM_SYS_FORCE_STATIC     /* use a fixed, preallocated pool */
+#define FIO_MEM_SYS_STATIC_SIZE_LOG 28 /* pool size: 2^28 bytes (256 MiB) */
+```
+
+Define these before the first include. By default, memory comes from the operating system (`mmap` or `VirtualAlloc`). Define `FIO_MEM_SYS_FORCE_STATIC` to use a fixed pool instead; the pool is also used on systems without a supported allocator.
+
+`FIO_MEM_SYS_STATIC_SIZE_LOG` must be at least `FIO_MEM_PAGE_SIZE_LOG + 2` (four pages). A single allocation may use at most half the pool.
+
+### Multiple Translation Units
+
+These functions have external linkage. Define `FIO_EXTERN` before the first include in every translation unit, and also define `FIO_EXTERN_COMPLETE` in exactly one of them. All units must use the same configuration.
+
+### `fio_mem_sys_alloc`
+
+```c
+void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log);
+```
+
+Allocates zeroed, page-aligned memory. Free it with `fio_mem_sys_free`.
+
+- `bytes`: size in bytes, rounded up to whole pages.
+- `alignment_log`: requests `2^alignment_log` byte alignment, from 0 to 24. Use 0 for page alignment.
+
+Returns NULL if `bytes` is 0 or on failure. On failure, `errno` is `ENOMEM` (out of memory) or `EINVAL` (alignment too large).
+
+### `fio_mem_sys_realloc`
+
+```c
+void *fio_mem_sys_realloc(void *mem,
+                          size_t old_len,
+                          size_t new_len,
+                          uint8_t alignment_log);
+```
+
+Resizes memory from `fio_mem_sys_alloc`, keeping existing data up to the smaller length. New pages are zeroed.
+
+- `mem`: the memory to resize. NULL allocates new memory.
+- `old_len`: the length used when `mem` was allocated (or last resized).
+- `new_len`: the new length. Zero frees `mem` and returns NULL.
+- `alignment_log`: as in `fio_mem_sys_alloc`. Don't request more alignment than `mem` already has.
+
+Returns the resized memory, which may have moved. On failure, returns NULL and `mem` remains valid and unchanged.
+
+### `fio_mem_sys_free`
+
+```c
+void fio_mem_sys_free(void *mem, size_t bytes);
+```
+
+Frees memory from `fio_mem_sys_alloc` or `fio_mem_sys_realloc`. `bytes` must be the length used when allocating (or last resizing) `mem`. NULL is ignored.
+
+A wrong length, a foreign pointer, or a double free may corrupt other allocations.
+
+### Thread Safety
+
+Different allocations can be used from different threads. Calls that use the same allocation must be synchronized by the caller.
+
+### Example
+
+```c
+#include "fio-stl/include.h"
+
+int main(void) {
+  size_t bytes = 8192;
+  void *p = fio_mem_sys_alloc(bytes, 0);
+  if (!p)
+    return 1;
+  void *grown = fio_mem_sys_realloc(p, bytes, 16384, 0);
+  if (!grown) {
+    fio_mem_sys_free(p, bytes); /* on failure, p is still valid */
+    return 1;
+  }
+  fio_mem_sys_free(grown, 16384);
+  return 0;
+}
+```
+
+---
 
 ## Unaligned Memory Access Knob
 

@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
                          "cert=ipc_cert_marker&pass=ipc_passphrase_marker"),
         "couldn't set IPC URL");
     fio___ipc_listen(NULL);
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
   }
   FIO_ASSERT(!fflush(ipc_log_stream) && !fseek(ipc_log_stream, 0, SEEK_SET),
              "couldn't read IPC diagnostics");

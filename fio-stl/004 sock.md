@@ -408,7 +408,7 @@ Returns the peer's numeric host when `with_port` is `false`, or its `host:port` 
 
 On Windows, the module initializes WinSock in a constructor and stores direct function pointers loaded from `Ws2_32.dll`. Wrapper functions translate common WinSock errors into `errno` values.
 
-The `fio___sock_wsa*` helpers are internal implementation details, not regular application API. Tiny dragons; leave them napping.
+The WinSock helpers behind these wrappers are internal implementation details, not regular application API. Tiny dragons; leave them napping.
 
 ### Ownership and Thread-Safety
 

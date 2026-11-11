@@ -25,7 +25,7 @@ Heap-allocation-free logging macros and assertion utilities. `FIO_LOG2STDERR` an
 ### `FIO_LOG_LEVEL_SET`
 
 ```c
-#define FIO_LOG_LEVEL_SET(new_level) fio___log_level_set(new_level)
+int FIO_LOG_LEVEL_SET(int new_level); /* macro */
 ```
 
 Sets the application-wide logging level. Returns the new level.
@@ -35,7 +35,7 @@ Sets the application-wide logging level. Returns the new level.
 ### `FIO_LOG_LEVEL_GET`
 
 ```c
-#define FIO_LOG_LEVEL_GET() ((fio___log_level()))
+int FIO_LOG_LEVEL_GET(void); /* macro */
 ```
 
 Returns the current logging level as an integer.

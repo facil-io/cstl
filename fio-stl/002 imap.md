@@ -236,46 +236,6 @@ Zeros the matching element and marks its index-map slot as freed. Returns `0` on
 
 Removal requires a zeroed element to be invalid; maps where it is valid (e.g., `FIO_IMAP_ALWAYS_VALID`) always return `-1`.
 
-### Internal Seeker Types
-
-#### `fio___imapN_seeker_s`
-
-```c
-typedef struct {
-  uintN_t pos;
-  uintN_t ipos;
-  uintN_t set_val;
-  bool is_valid;
-} fio___imapN_seeker_s;
-```
-
-Where `N` is `8`, `16`, `32`, or `64`. Low-level seeker used by other STL internals.
-
-#### `fio___imapN_seek`
-
-```c
-FIO_SFUNC fio___imapN_seeker_s fio___imapN_seek(
-    void *ary,
-    uintN_t *imap,
-    const uintN_t capa_bits,
-    void *pobj,
-    uintN_t hash,
-    bool cmp_fn(void *arry, void *obj, uintN_t indx),
-    const size_t max_attempts);
-```
-
-Low-level seek through an index map. Generally used internally.
-
-#### `fio___imapN_set`
-
-```c
-FIO_IFUNC void fio___imapN_set(uintN_t *imap,
-                               uintN_t ipos,
-                               uintN_t set_val);
-```
-
-Writes `set_val` into `imap[ipos]`.
-
 ### Example
 
 ```c

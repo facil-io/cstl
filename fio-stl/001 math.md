@@ -40,7 +40,7 @@ bool fio_math_is_iprime(int64_t n);
 
 `fio_math_is_uprime` tests whether `n` is probably prime. `fio_math_is_iprime` tests the absolute value of `n` (`INT64_MIN` is handled as `2^63`).
 
-For `n < FIO_PRIME_TABLE_LIMIT` (default `1024`) the test is deterministic using a small sieve. Larger values use Miller–Rabin with `10` rounds. Internal helpers `fio___is_prime_table` and `fio___is_prime_maybe` implement the two paths.
+For `n < FIO_PRIME_TABLE_LIMIT` (default `1024`) the test is deterministic using a small sieve. Larger values use Miller–Rabin with `10` rounds.
 
 ## 64-bit add / sub / mul with carry
 
@@ -84,32 +84,9 @@ void     fio_math_mul(uint64_t *restrict dest,
 
 When `__uint128_t` is available, `fio_math_addc128` and `fio_math_add2` provide the same carry-style addition for 128-bit words.
 
-## Internal multiplication helpers
+A zero `len` passed to `fio_math_mul` writes nothing.
 
-`fio_math_mul` dispatches to specialized helpers depending on `len`:
-
-* `fio___math_mul_long` — optimized schoolbook multiplication, loop-unrolled, with a `__uint128_t` fast path.
-* `fio___math_mul_256` — fully unrolled 4-word (256-bit) multiply.
-* `fio___math_mul_512` — semi-unrolled 8-word (512-bit) multiply.
-* `fio___math_mul_1024` — semi-unrolled 16-word (1024-bit) multiply, mostly used as a fallback.
-
-For large numbers:
-
-```c
-#define FIO___MATH_KARATSUBA_THRESHOLD 32
-#define FIO___MATH_KARATSUBA_LIMIT     256
-```
-
-When `len` is even and between these bounds (inclusive), `fio_math_mul` calls `fio___math_mul_karatsuba`. Longer inputs use schoolbook multiplication, keeping stack use bounded. A zero `len` writes nothing.
-
-```c
-void fio___math_mul_karatsuba(uint64_t *restrict dest,
-                              const uint64_t *a,
-                              const uint64_t *b,
-                              size_t len);
-```
-
-`fio___math_mul_karatsuba` splits `a` and `b` into low/high halves, computes `z0`, `z1`, and `z2`, then combines them as `z2*B^2 + z1*B + z0`. It uses `fio___math_mul_norecurse` for the three half-sized sub-products and allocates scratch buffers on the stack. `len` must be even and no larger than `FIO___MATH_KARATSUBA_LIMIT`; on MSVC or pre-C++14 the stack buffers are fixed at that limit.
+**Limits:** `fio_math_mul` uses Karatsuba multiplication when `len` is even and between 32 and 256 words (2,048 to 16,384 bits, inclusive). Karatsuba needs stack scratch memory of about `(4 * len + 4) * 8` bytes (up to ~8 KiB). Shorter inputs, odd lengths and longer inputs use schoolbook multiplication, which needs no scratch memory, so stack use stays bounded for any `len`.
 
 ## See also
 

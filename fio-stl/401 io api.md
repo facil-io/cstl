@@ -13,7 +13,7 @@ See [./400 io-overview.md](./400 io-overview.md) for the full IO / IPC /
 PubSub / HTTP stack. TLS backends are covered by
 [./405 openssl.md](./405 openssl.md) and [./405 tls13.md](./405 tls13.md).
 Socket helpers are documented in [./004 sock.md](./004 sock.md), timers and
-queues in [./102 queue.md](./102 queue.md), and lifecycle callbacks in
+queues in [./011 queue.md](./011 queue.md), and lifecycle callbacks in
 [./004 state callbacks.md](./004 state callbacks.md).
 
 ---
@@ -66,8 +66,10 @@ stop. `fio_io_add_workers` and `fio_io_restart` are cluster/process helpers;
 `fio_io_restart_on_signal` binds hot restart to a signal.
 
 SIGINT/SIGTERM handlers only publish an atomic stop request; the reactor logs
-and starts graceful shutdown on its next review. A second stop signal exits
-the receiving process immediately without cleanup. Required signal-monitor
+and starts graceful shutdown on its next review. Stop signals arriving within
+100ms of the first are treated as the same request (e.g., on CTRL+C a worker
+receives both the terminal's SIGINT and the root process's SIGTERM). A later
+stop signal exits the receiving process immediately without cleanup. Required signal-monitor
 registration failure is fatal rather than starting without stop protection.
 SIGPIPE suppression is process-lifetime, shared with OpenSSL, and remains
 active after reactor shutdown.

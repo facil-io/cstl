@@ -33,11 +33,17 @@ static void exercise_stop(void) {
 static void exercise_force(void) {
   test_deadline();
   fio___io_signal_stopping = 0;
+  fio___io_signal_stopping_at = 0;
   FIO_ASSERT(!fio_signal_monitor(.sig = SIGTERM,
                                  .callback = fio___io_signal_stop,
                                  .immediate = 1),
              "register forced stop");
   FIO_ASSERT(!raise(SIGTERM), "first stop");
+  /* e.g., terminal SIGINT + master SIGTERM: one stop request */
+  FIO_ASSERT(!raise(SIGTERM), "stop within collapse window is collapsed");
+  int64_t until = fio_time_milli() + FIO___IO_SIGNAL_COLLAPSE_MS + 20;
+  while (fio_time_milli() < until)
+    fio_thread_yield();
   raise(SIGTERM);
   _exit(1);
 }

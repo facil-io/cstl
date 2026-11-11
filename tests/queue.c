@@ -1,12 +1,14 @@
 /* *****************************************************************************
-Test - queue and timer queue (`102 queue.h`)
+Test - queue and timer queue (`011 queue.h`)
 ***************************************************************************** */
 #include "test-helpers.h"
 
 #define FIO_QUEUE
 #include FIO_INCLUDE_FILE
 
-#define FIO___QUEUE_TEST_COUNT (FIO_QUEUE_TASKS_PER_ALLOC * 4)
+/* tasks per allocation block (approximate, used to cross block bounds) */
+#define FIO___QUEUE_TEST_BLOCK (4096 / sizeof(fio_queue_task_s))
+#define FIO___QUEUE_TEST_COUNT (FIO___QUEUE_TEST_BLOCK * 4)
 
 typedef struct {
   fio_queue_s *q;
@@ -38,14 +40,8 @@ FIO_SFUNC void fio___queue_schedule_more(void *info_, void *unused_) {
   fio_atomic_add(info->counter, 1);
   if (!--info->remaining)
     return;
-  if (info->remaining & 1) {
     FIO_ASSERT(!fio_queue_push(info->q, fio___queue_schedule_more, info, NULL),
                "queue push from task failed");
-  } else {
-    FIO_ASSERT(
-        !fio_queue_push_urgent(info->q, fio___queue_schedule_more, info, NULL),
-        "urgent queue push from task failed");
-  }
 }
 
 FIO_SFUNC int fio___queue_timer_task(void *counter_, void *should_stop_) {
@@ -54,8 +50,8 @@ FIO_SFUNC int fio___queue_timer_task(void *counter_, void *should_stop_) {
 }
 
 FIO_SFUNC void test_queue_basic_ordering(void) {
-  fio_queue_s *q = fio_queue_new();
-  FIO_ASSERT(q, "fio_queue_new returned NULL");
+  fio_queue_s q_, *q = &q_;
+  fio_queue_init(q);
 
   fio___queue_order_task(NULL, NULL);
   for (size_t i = 0; i < FIO___QUEUE_TEST_COUNT; ++i) {
@@ -65,10 +61,9 @@ FIO_SFUNC void test_queue_basic_ordering(void) {
                                .udata2 = (void *)(i + 2)),
                "fio_queue_push failed");
   }
-  FIO_ASSERT(fio_queue_count(q) == FIO___QUEUE_TEST_COUNT,
-             "queue count after pushes");
+  FIO_ASSERT(!fio_queue_is_empty(q), "queue empty after pushes");
   fio_queue_perform_all(q);
-  FIO_ASSERT(!fio_queue_count(q), "queue should be empty after perform_all");
+  FIO_ASSERT(fio_queue_is_empty(q), "queue should be empty after perform_all");
   FIO_ASSERT(fio_queue_perform(q) == -1, "empty queue perform should fail");
 
   uintptr_t counter = 0;
@@ -81,25 +76,13 @@ FIO_SFUNC void test_queue_basic_ordering(void) {
   fio_queue_perform_all(q);
   FIO_ASSERT(counter == FIO___QUEUE_TEST_COUNT,
              "queued increment count mismatch");
-  fio_queue_free(q);
+  fio_queue_destroy(q);
 }
 
-FIO_SFUNC void test_queue_urgent_and_recursive_tasks(void) {
+FIO_SFUNC void test_queue_recursive_tasks(void) {
   fio_queue_s q;
   fio_queue_init(&q);
-
-  for (size_t i = 0; i < (FIO_QUEUE_TASKS_PER_ALLOC * 3); ++i) {
-    FIO_ASSERT(!fio_queue_push_urgent(&q,
-                                      .fn = (void (*)(void *, void *))(i + 1),
-                                      .udata1 = (void *)(i + 1)),
-               "fio_queue_push_urgent failed");
-  }
-  for (size_t i = 0; i < (FIO_QUEUE_TASKS_PER_ALLOC * 3); ++i) {
-    fio_queue_task_s t = fio_queue_pop(&q);
-    FIO_ASSERT(t.fn && (size_t)t.udata1 == (FIO_QUEUE_TASKS_PER_ALLOC * 3) - i,
-               "urgent queue pop ordering error");
-  }
-  FIO_ASSERT(fio_queue_pop(&q).fn == NULL, "pop should fail on empty queue");
+  FIO_ASSERT(fio_queue_perform(&q) == -1, "perform should fail on empty queue");
 
   uintptr_t counter = 0;
   fio___queue_test_s info = {
@@ -109,10 +92,59 @@ FIO_SFUNC void test_queue_urgent_and_recursive_tasks(void) {
   };
   FIO_ASSERT(!fio_queue_push(&q, fio___queue_schedule_more, &info, NULL),
              "initial recursive task push failed");
-  while (fio_queue_count(&q))
+  while (!fio_queue_is_empty(&q))
     fio_queue_perform_all(&q);
   FIO_ASSERT(counter == 128, "recursive scheduling count mismatch");
 
+  fio_queue_destroy(&q);
+}
+
+/* Task blocks are allocated lazily; destroy frees them; reused (dirty) blocks
+ * never leak stale tasks. */
+FIO_SFUNC void test_queue_lazy_blocks(void) {
+  static fio_queue_s sq = FIO_QUEUE_STATIC_INIT(sq);
+  uintptr_t counter = 0;
+  FIO_ASSERT(!sq.head.tasks && !sq.tail.tasks,
+             "static queue should start without blocks");
+  FIO_ASSERT(fio_queue_is_empty(&sq) && fio_queue_perform(&sq) == -1,
+             "static queue starts empty");
+  FIO_ASSERT(!fio_queue_push(&sq, fio___queue_increment_task, &counter),
+             "static queue push failed");
+  FIO_ASSERT(sq.head.tasks && sq.head.tasks == sq.tail.tasks,
+             "first push should allocate one block");
+  FIO_ASSERT(!fio_queue_perform(&sq) && counter == 1,
+             "static queue perform failed");
+  fio_queue_destroy(&sq);
+  FIO_ASSERT(!sq.head.tasks && !sq.tail.tasks, "destroy should free blocks");
+
+  fio_queue_s q;
+  fio_queue_init(&q);
+  FIO_ASSERT(!q.head.tasks && !q.tail.tasks, "init should not allocate");
+  const size_t total = FIO___QUEUE_TEST_BLOCK * 3;
+  for (int round = 0; round < 2; ++round) { /* round 1 reuses dirty blocks */
+    fio___queue_order_task(NULL, NULL); /* reset order counter */
+    for (size_t i = 0; i < total; ++i)
+      FIO_ASSERT(!fio_queue_push(&q,
+                                 .fn = fio___queue_order_task,
+                                 .udata1 = (void *)(i + 1),
+                                 .udata2 = (void *)(i + 2)),
+                 "fio_queue_push failed");
+    FIO_ASSERT(q.head.tasks != q.tail.tasks, "pushes should span blocks");
+    if (round) {
+      fio_queue_destroy(&q); /* frees pending blocks */
+      break;
+    }
+    fio_queue_perform_all(&q); /* fio___queue_order_task tests order */
+    FIO_ASSERT(fio_queue_perform(&q) == -1, "lazy blocks should be empty");
+    FIO_ASSERT(q.head.tasks && q.head.tasks == q.tail.tasks,
+               "a drained queue should keep exactly one block");
+  }
+  FIO_ASSERT(fio_queue_is_empty(&q) && !q.head.tasks, "destroy should empty");
+  counter = 0;
+  FIO_ASSERT(!fio_queue_push(&q, fio___queue_increment_task, &counter) &&
+                 !fio_queue_perform(&q) && fio_queue_perform(&q) == -1 &&
+                 counter == 1,
+             "stale task after destroy");
   fio_queue_destroy(&q);
 }
 
@@ -134,10 +166,8 @@ FIO_SFUNC void test_timer_queue(void) {
     uint64_t now = fio_time_milli();
     fio_timer_push2queue(&q, &timers, now);
     fio_timer_push2queue(&q, &timers, now);
-    FIO_ASSERT(fio_queue_count(&q) == 1,
-               "timer should enqueue one pending task");
-    fio_queue_perform(&q);
-    FIO_ASSERT(!fio_queue_count(&q), "timer target queue should be empty");
+    FIO_ASSERT(!fio_queue_perform(&q), "timer should enqueue a task");
+    FIO_ASSERT(fio_queue_is_empty(&q), "timer should enqueue one task only");
     FIO_ASSERT(counter == i + 1, "timer run count mismatch");
   }
   fio_timer_destroy(&timers);
@@ -153,8 +183,7 @@ FIO_SFUNC void test_timer_queue(void) {
                      .repetitions = 1,
                      .start_at = now - 10);
   fio_timer_push2queue(&q, &timers, now);
-  FIO_ASSERT(fio_queue_count(&q) == 1, "single-use timer not enqueued");
-  fio_queue_perform(&q);
+  FIO_ASSERT(!fio_queue_perform(&q), "single-use timer not enqueued");
   FIO_ASSERT(counter == 2, "single-use timer plus on_finish count mismatch");
   fio_timer_destroy(&timers);
   FIO_ASSERT(!timers.next, "timer queue should be empty after destroy");
@@ -261,8 +290,8 @@ FIO_SFUNC void test_queue_workers_noop_without_consumers(void) {
 
 FIO_SFUNC void test_queue_workers_basic(void) {
   const uintptr_t total = FIO___QUEUE_TEST_COUNT;
-  fio_queue_s *q = fio_queue_new();
-  FIO_ASSERT(q, "fio_queue_new returned NULL");
+  fio_queue_s q_, *q = &q_;
+  fio_queue_init(q);
   uintptr_t started = fio___queue_workers_load(&fio___queue_workers_started);
   uintptr_t ended = fio___queue_workers_load(&fio___queue_workers_ended);
 
@@ -286,7 +315,7 @@ FIO_SFUNC void test_queue_workers_basic(void) {
   FIO_ASSERT(fio___queue_workers_load(&info.sum) ==
                  fio___queue_workers_sum_up_to(total),
              "task sum mismatch - task(s) lost or performed twice");
-  FIO_ASSERT(!fio_queue_count(q), "queue not empty after workers drained it");
+  FIO_ASSERT(fio_queue_is_empty(q), "queue not empty after workers drained it");
   fio_queue_workers_wake(q); /* must be safe while workers are idle */
 
   /* teardown */
@@ -304,7 +333,7 @@ FIO_SFUNC void test_queue_workers_basic(void) {
   FIO_ASSERT(!fio_queue_perform(q), "perform after worker teardown failed");
   FIO_ASSERT(fio___queue_workers_load(&info.done) == total + 1,
              "task after worker teardown not performed");
-  fio_queue_free(q);
+  fio_queue_destroy(q);
 }
 
 FIO_SFUNC void test_queue_workers_backlog(void) {
@@ -385,15 +414,10 @@ FIO_SFUNC void fio___queue_workers_spawn_task(void *id_, void *info_) {
   uintptr_t id = fio_atomic_add_fetch(&info->issued, 1);
   if (id > info->total)
     return;
-  int err = (id & 1)
-                ? fio_queue_push(info->q,
-                                 .fn = fio___queue_workers_spawn_task,
-                                 .udata1 = (void *)id,
-                                 .udata2 = info)
-                : fio_queue_push_urgent(info->q,
-                                        .fn = fio___queue_workers_spawn_task,
-                                        .udata1 = (void *)id,
-                                        .udata2 = info);
+  int err = fio_queue_push(info->q,
+                           .fn = fio___queue_workers_spawn_task,
+                           .udata1 = (void *)id,
+                           .udata2 = info);
   FIO_ASSERT(!err, "recursive worker push failed");
 }
 
@@ -421,9 +445,7 @@ FIO_SFUNC void test_queue_workers_concurrent_producers(void) {
   FIO_ASSERT(fio___queue_workers_load(&info.sum) ==
                  fio___queue_workers_sum_up_to(total),
              "concurrent sum mismatch - task(s) lost or performed twice");
-  FIO_ASSERT(!fio_queue_count(&q),
-             "queue not empty after concurrent drain (count: %u)",
-             fio_queue_count(&q));
+  FIO_ASSERT(fio_queue_is_empty(&q), "queue not empty after concurrent drain");
   fio_queue_workers_stop(&q);
   fio_queue_workers_join(&q);
   fio___queue_workers_assert_lifecycle(started + 8, ended + 8);
@@ -469,8 +491,8 @@ FIO_SFUNC void test_queue_workers_repeated_cycles(void) {
 
 FIO_SFUNC void test_queue_workers_destroy_teardown(void) {
   const uintptr_t total = 1024;
-  fio_queue_s *q = fio_queue_new();
-  FIO_ASSERT(q, "fio_queue_new returned NULL");
+  fio_queue_s q_, *q = &q_;
+  fio_queue_init(q);
   uintptr_t started = fio___queue_workers_load(&fio___queue_workers_started);
   uintptr_t ended = fio___queue_workers_load(&fio___queue_workers_ended);
   FIO_ASSERT(!fio_queue_workers_add(q, 3), "fio_queue_workers_add failed");
@@ -486,14 +508,13 @@ FIO_SFUNC void test_queue_workers_destroy_teardown(void) {
              "workers did not drain the queue (%zu/%zu)",
              (size_t)fio___queue_workers_load(&info.done),
              (size_t)total);
-  /* teardown without explicit stop/join: fio_queue_free (via
-     fio_queue_destroy) must stop and join the idle worker group itself. */
-  fio_queue_free(q);
+  /* teardown without explicit stop/join: fio_queue_destroy must stop and join the idle worker group itself. */
+  fio_queue_destroy(q);
   fio___queue_workers_assert_lifecycle(started + 3, ended + 3);
 }
 
 /* Destroying a queue without workers must NOT perform pending tasks: a full
-   queue may be discarded. Uses several ring buffers to exercise freeing. */
+   queue may be discarded. Uses several task blocks to exercise freeing. */
 FIO_SFUNC void test_queue_destroy_discards_without_workers(void) {
   fio_queue_s q;
   fio_queue_init(&q);
@@ -501,15 +522,10 @@ FIO_SFUNC void test_queue_destroy_discards_without_workers(void) {
   for (size_t i = 0; i < FIO___QUEUE_TEST_COUNT; ++i)
     FIO_ASSERT(!fio_queue_push(&q, fio___queue_increment_task, &counter, NULL),
                "push failed");
-  FIO_ASSERT(!fio_queue_push_urgent(&q,
-                                    fio___queue_increment_task,
-                                    &counter,
-                                    NULL),
-             "urgent push failed");
   fio_queue_destroy(&q);
   FIO_ASSERT(!counter, "destroy without workers performed tasks (%zu)",
              (size_t)counter);
-  FIO_ASSERT(!fio_queue_count(&q), "queue not empty after destroy");
+  FIO_ASSERT(fio_queue_is_empty(&q), "queue not empty after destroy");
   /* queue is re-initialized and remains usable */
   FIO_ASSERT(!fio_queue_push(&q, fio___queue_increment_task, &counter, NULL),
              "push after destroy failed");
@@ -542,7 +558,7 @@ FIO_SFUNC void test_queue_workers_join_drains(void) {
   FIO_ASSERT(fio___queue_workers_load(&info.sum) ==
                  fio___queue_workers_sum_up_to(total),
              "join drain sum mismatch - task(s) lost or performed twice");
-  FIO_ASSERT(!fio_queue_count(&q), "queue not empty after join");
+  FIO_ASSERT(fio_queue_is_empty(&q), "queue not empty after join");
   fio___queue_workers_assert_lifecycle(started + 2, ended + 2);
 
   /* same promise for fio_queue_destroy with active workers */
@@ -562,6 +578,160 @@ FIO_SFUNC void test_queue_workers_join_drains(void) {
   fio___queue_workers_assert_lifecycle(started + 4, ended + 4);
 }
 
+/* *****************************************************************************
+MPMC: producers and consumers threads (no workers), per producer FIFO order
+***************************************************************************** */
+#define FIO___QUEUE_MPMC_PER_PRODUCER 100000UL
+#define FIO___QUEUE_MPMC_MAX          8
+
+static fio_queue_s fio___queue_mpmc = FIO_QUEUE_STATIC_INIT(fio___queue_mpmc);
+static uintptr_t fio___queue_mpmc_done;
+static uintptr_t fio___queue_mpmc_errors;
+static uintptr_t fio___queue_mpmc_produced;
+static __thread size_t fio___queue_mpmc_last[FIO___QUEUE_MPMC_MAX + 1];
+
+/* each consumer sees every producer's tasks in push order */
+FIO_SFUNC void fio___queue_mpmc_task(void *prod_, void *seq_) {
+  size_t prod = (size_t)prod_, seq = (size_t)seq_;
+  if (fio___queue_mpmc_last[prod] >= seq)
+    fio_atomic_add(&fio___queue_mpmc_errors, 1);
+  fio___queue_mpmc_last[prod] = seq;
+  fio_atomic_add(&fio___queue_mpmc_done, 1);
+}
+
+FIO_SFUNC void *fio___queue_mpmc_producer(void *id) {
+  for (size_t i = 1; i <= FIO___QUEUE_MPMC_PER_PRODUCER; ++i)
+    FIO_ASSERT(!fio_queue_push(&fio___queue_mpmc,
+                               .fn = fio___queue_mpmc_task,
+                               .udata1 = id,
+                               .udata2 = (void *)i),
+               "MPMC push failed");
+  return NULL;
+}
+
+FIO_SFUNC void *fio___queue_mpmc_consumer(void *ignr_) {
+  FIO_MEMSET(fio___queue_mpmc_last, 0, sizeof(fio___queue_mpmc_last));
+  for (;;) {
+    if (!fio_queue_perform(&fio___queue_mpmc))
+      continue;
+    if (fio___queue_workers_load(&fio___queue_mpmc_produced) &&
+        fio_queue_is_empty(&fio___queue_mpmc))
+      break;
+    FIO_THREAD_YIELD();
+  }
+  return ignr_;
+}
+
+FIO_SFUNC void test_queue_mpmc(void) {
+  size_t shapes[][2] = {{1, 1}, {4, 1}, {1, 4}, {4, 4}, {8, 2}};
+  for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+    const size_t np = shapes[s][0], nc = shapes[s][1];
+    fio_thread_t p[FIO___QUEUE_MPMC_MAX], c[FIO___QUEUE_MPMC_MAX];
+    fio___queue_mpmc_done = fio___queue_mpmc_errors = 0;
+    fio___queue_mpmc_produced = 0;
+    for (size_t i = 0; i < nc; ++i)
+      FIO_ASSERT(!fio_thread_create(c + i, fio___queue_mpmc_consumer, NULL),
+                 "consumer thread failed");
+    for (size_t i = 0; i < np; ++i)
+      FIO_ASSERT(!fio_thread_create(p + i,
+                                    fio___queue_mpmc_producer,
+                                    (void *)(i + 1)),
+                 "producer thread failed");
+    for (size_t i = 0; i < np; ++i)
+      fio_thread_join(p + i);
+    fio_atomic_or(&fio___queue_mpmc_produced, 1);
+    for (size_t i = 0; i < nc; ++i)
+      fio_thread_join(c + i);
+    FIO_ASSERT(fio___queue_mpmc_done == np * FIO___QUEUE_MPMC_PER_PRODUCER,
+               "MPMC %zuPx%zuC lost tasks (%zu)",
+               np,
+               nc,
+               (size_t)fio___queue_mpmc_done);
+    FIO_ASSERT(!fio___queue_mpmc_errors,
+               "MPMC %zuPx%zuC order errors",
+               np,
+               nc);
+    FIO_ASSERT(fio_queue_is_empty(&fio___queue_mpmc), "MPMC queue not empty");
+  }
+  fio_queue_destroy(&fio___queue_mpmc);
+}
+
+/* A task that blocks its worker until the test opens the gate. */
+typedef struct {
+  uintptr_t started; /* blockers running */
+  uintptr_t gate;    /* set to release blockers */
+  uintptr_t done;    /* blockers finished */
+} fio___queue_blocker_s;
+
+FIO_SFUNC void fio___queue_workers_blocker_task(void *b_, void *unused_) {
+  fio___queue_blocker_s *b = (fio___queue_blocker_s *)b_;
+  (void)unused_;
+  fio_atomic_add(&b->started, 1);
+  while (!fio___queue_workers_load(&b->gate))
+    fio_thread_yield();
+  fio_atomic_add(&b->done, 1);
+}
+
+FIO_SFUNC void fio___queue_workers_idle_pause(int64_t ms) {
+  int64_t until = fio_time_milli() + ms;
+  while (fio_time_milli() < until)
+    fio_thread_yield();
+}
+
+/* Regression (lost wakeup): tasks pushed while some workers are busy (and the
+   queue is empty) must be picked up by the remaining idle workers. */
+FIO_SFUNC void fio___queue_workers_test_idle_pickup(size_t groups,
+                                                    size_t per_group) {
+  const size_t workers = groups * per_group;
+  fio_queue_s q;
+  fio_queue_init(&q);
+  uintptr_t started = fio___queue_workers_load(&fio___queue_workers_started);
+  for (size_t i = 0; i < groups; ++i)
+    FIO_ASSERT(!fio_queue_workers_add(&q, per_group), "group add failed");
+  fio___queue_workers_assert_lifecycle(started + workers,
+                                       fio___queue_workers_load(
+                                           &fio___queue_workers_ended));
+  for (size_t blocked = 1; blocked < workers; ++blocked) {
+    fio___queue_blocker_s b = {0};
+    fio___queue_workers_idle_pause(20); /* let all workers sleep (cond_wait) */
+    for (size_t i = 0; i < blocked; ++i) {
+      FIO_ASSERT(!fio_queue_push(&q, fio___queue_workers_blocker_task, &b),
+                 "blocker push failed");
+      FIO_ASSERT(!fio___queue_workers_wait(&b.started, i + 1, 2000),
+                 "idle worker didn't pick up blocker %zu/%zu (%zu groups)",
+                 i + 1,
+                 blocked,
+                 groups);
+      fio___queue_workers_idle_pause(5); /* queue empty, idle workers sleep */
+    }
+    uintptr_t fast = 0;
+    for (uintptr_t i = 1; i <= 8; ++i) {
+      FIO_ASSERT(!fio_queue_push(&q, fio___queue_increment_task, &fast),
+                 "fast push failed");
+      FIO_ASSERT(!fio___queue_workers_wait(&fast, i, 2000),
+                 "lost wakeup: task %zu not performed while %zu/%zu workers "
+                 "blocked (%zu groups)",
+                 (size_t)i,
+                 blocked,
+                 workers,
+                 groups);
+      fio___queue_workers_idle_pause(2);
+    }
+    FIO_ASSERT(!fio___queue_workers_load(&b.done),
+               "blockers finished early - test is invalid");
+    fio_atomic_or(&b.gate, 1);
+    FIO_ASSERT(!fio___queue_workers_wait(&b.done, blocked, 2000),
+               "blockers did not finish");
+  }
+  fio_queue_workers_join(&q);
+  fio_queue_destroy(&q);
+}
+
+FIO_SFUNC void test_queue_workers_idle_pickup(void) {
+  fio___queue_workers_test_idle_pickup(1, 4);
+  fio___queue_workers_test_idle_pickup(2, 2);
+}
+
 int main(void) {
   fio_state_callback_add(FIO_CALL_ON_WORKER_THREAD_START,
                          fio___queue_worker_started_callback,
@@ -570,8 +740,10 @@ int main(void) {
                          fio___queue_worker_ended_callback,
                          NULL);
   test_queue_basic_ordering();
-  test_queue_urgent_and_recursive_tasks();
+  test_queue_recursive_tasks();
+  test_queue_lazy_blocks();
   test_timer_queue();
+  test_queue_mpmc();
   test_queue_destroy_discards_without_workers();
   test_queue_workers_noop_without_consumers();
   test_queue_workers_basic();
@@ -581,6 +753,7 @@ int main(void) {
   test_queue_workers_destroy_teardown();
   test_queue_workers_join_drains();
   test_queue_workers_multiple_groups();
+  test_queue_workers_idle_pickup();
   FIO_ASSERT(fio___queue_workers_load(&fio___queue_workers_started) ==
                  fio___queue_workers_load(&fio___queue_workers_ended),
              "worker thread lifecycle leak: %zu started vs %zu ended",

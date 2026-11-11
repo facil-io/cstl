@@ -4,12 +4,12 @@ Generated automatically from code documentation comments in `./fio-stl/*.h`. Do 
 
 The [`fio-stl.md`](fio-stl) contains logic and explanations, here are listed all the public symbols detected (correctly or incorrectly), allowing for a quick reference (using your browser's / editor's search capabilities).
 
-Total symbols: 3267.
+Total symbols: 3278.
 
 ## Contents
 
 - [`./fio-stl/000 copyright.h`](#fio-stl-000-copyright-h) — 1
-- [`./fio-stl/000 core.h`](#fio-stl-000-core-h) — 1775
+- [`./fio-stl/000 core.h`](#fio-stl-000-core-h) — 1778
 - [`./fio-stl/001 header.h`](#fio-stl-001-header-h) — 14
 - [`./fio-stl/001 logging.h`](#fio-stl-001-logging-h) — 1
 - [`./fio-stl/001 memalt.h`](#fio-stl-001-memalt-h) — 5
@@ -34,14 +34,14 @@ Total symbols: 3267.
 - [`./fio-stl/004 time.h`](#fio-stl-004-time-h) — 17
 - [`./fio-stl/004 websocket parser.h`](#fio-stl-004-websocket-parser-h) — 29
 - [`./fio-stl/005 cli.h`](#fio-stl-005-cli-h) — 23
-- [`./fio-stl/010 mem.h`](#fio-stl-010-mem-h) — 50
+- [`./fio-stl/010 mem.h`](#fio-stl-010-mem-h) — 47
+- [`./fio-stl/011 queue.h`](#fio-stl-011-queue-h) — 25
 - [`./fio-stl/011 string core.h`](#fio-stl-011-string-core-h) — 107
 - [`./fio-stl/012 data.h`](#fio-stl-012-data-h) — 17
 - [`./fio-stl/012 gfm.h`](#fio-stl-012-gfm-h) — 10
 - [`./fio-stl/012 json.h`](#fio-stl-012-json-h) — 12
 - [`./fio-stl/012 urlencoded.h`](#fio-stl-012-urlencoded-h) — 3
 - [`./fio-stl/102 poll api.h`](#fio-stl-102-poll-api-h) — 17
-- [`./fio-stl/102 queue.h`](#fio-stl-102-queue-h) — 28
 - [`./fio-stl/102 stream.h`](#fio-stl-102-stream-h) — 16
 - [`./fio-stl/103 md2html.h`](#fio-stl-103-md2html-h) — 2
 - [`./fio-stl/104 mustache.h`](#fio-stl-104-mustache-h) — 14
@@ -56,10 +56,11 @@ Total symbols: 3267.
 - [`./fio-stl/154 ed25519.h`](#fio-stl-154-ed25519-h) — 13
 - [`./fio-stl/154 p256.h`](#fio-stl-154-p256-h) — 6
 - [`./fio-stl/154 p384.h`](#fio-stl-154-p384-h) — 5
-- [`./fio-stl/155 der.h`](#fio-stl-155-der-h) — 18
+- [`./fio-stl/155 der.h`](#fio-stl-155-der-h) — 20
 - [`./fio-stl/155 rsa.h`](#fio-stl-155-rsa-h) — 9
+- [`./fio-stl/156 mldsa.h`](#fio-stl-156-mldsa-h) — 11
 - [`./fio-stl/156 mlkem.h`](#fio-stl-156-mlkem-h) — 17
-- [`./fio-stl/156 x509.h`](#fio-stl-156-x509-h) — 71
+- [`./fio-stl/156 x509.h`](#fio-stl-156-x509-h) — 72
 - [`./fio-stl/157 pem.h`](#fio-stl-157-pem-h) — 9
 - [`./fio-stl/159 argon2.h`](#fio-stl-159-argon2-h) — 6
 - [`./fio-stl/159 lyra2.h`](#fio-stl-159-lyra2-h) — 5
@@ -103,7 +104,7 @@ _Symbol type:_ `macro`
 
 ## <a id="fio-stl-000-core-h"></a> `./fio-stl/000 core.h`
 
-1775 public symbols.
+1778 public symbols.
 
 ### Definition / Code Generation Macros
 
@@ -128,6 +129,8 @@ _Symbol type:_ `macro`
   /** Returns current value of property within the struct / union. */   \
   static F_type FIO_NAME(namespace, field_name)(T_type * o) {   \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `get`!");   \
+    if (!o)   \
+      return (F_type){0};   \
     return o->field_name;   \
   }
 ```
@@ -161,6 +164,8 @@ _Symbol type:_ `macro`
   static F_type FIO_NAME(FIO_NAME(namespace, F_name), set)(T_type * o,   \
                                                            F_type new_value) {   \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `set`!");   \
+    if (!o)   \
+      return (F_type){0};   \
     F_type old_value = o->F_name;   \
     o->F_name = new_value;   \
     on_set(o);   \
@@ -169,20 +174,6 @@ _Symbol type:_ `macro`
 ```
 
 Defines a `set` function for a field within a struct / union.
-
-_Note:_  this MACRO defines or declares code.
-
-_Symbol type:_ `macro`
-
-#### `FIO_DEF_GETSET_FUNC`
-
-```c
-#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set)   \
-  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)   \
-  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
-```
-
-Defines `get/set` functions for a field within a struct / union.
 
 _Note:_  this MACRO defines or declares code.
 
@@ -197,6 +188,20 @@ _Symbol type:_ `macro`
 ```
 
 Declares (names) `get/set` functions for a field within a struct / union.
+
+_Note:_  this MACRO defines or declares code.
+
+_Symbol type:_ `macro`
+
+#### `FIO_DEF_GETSET_FUNC`
+
+```c
+#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set)   \
+  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)   \
+  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
+```
+
+Defines `get/set` functions for a field within a struct / union.
 
 _Note:_  this MACRO defines or declares code.
 
@@ -337,7 +342,7 @@ _Symbol type:_ `macro`
         map_[FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations)];   \
     FIO_ALIGN(64) name##__slot_s slot_[(max_concurrent_allocations)];   \
   } name##___state;   \
-  /** Checks out a slot; returns its data block, or NULL when all are busy. */   \
+  /** Checks out a slot; returns NULL when all slots are in use. */   \
   FIO_SFUNC FIO_WARN_UNUSED type_T *name##_try(void) {   \
     for (size_t w = 0;   \
          w < FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations);   \
@@ -360,14 +365,16 @@ _Symbol type:_ `macro`
     }   \
     return NULL;   \
   }   \
-  /** Releases a slot previously returned by name##_try. */   \
-  FIO_SFUNC void name##_free(type_T *ptr) {   \
+  /** Releases a slot previously returned by name##_try. Fails if foreign. */   \
+  FIO_SFUNC int name##_free(type_T *ptr) {   \
     size_t at = ((uintptr_t)ptr - (uintptr_t)name##___state.slot_) /   \
                 sizeof(name##__slot_s);   \
-    if (at < (size_t)(max_concurrent_allocations) &&   \
-        ptr == name##___state.slot_[at].data_)   \
-      fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),   \
-                     ~FIO___SAFE_ALLOC_MAP_BIT(at));   \
+    if (FIO_UNLIKELY(at >= (size_t)(max_concurrent_allocations) ||   \
+                     ptr != name##___state.slot_[at].data_))   \
+      return -1;   \
+    fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),   \
+                   ~FIO___SAFE_ALLOC_MAP_BIT(at));   \
+    return 0;   \
   }   \
   /** Returns the logical arena capacity in `type_T` units. */   \
   FIO_IFUNC size_t name##_size(void) {   \
@@ -375,7 +382,330 @@ _Symbol type:_ `macro`
   }
 ```
 
+FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation,
+                          max_concurrent_allocations)
 
+Defines a static pool of `max_concurrent_allocations` scratch slots, each
+holding `units_per_allocation` elements of `type_T`. Thread-safe.
+
+Generates three `static` functions:
+  type_T *name##_try(void);      - checks out a slot; NULL if all are in use.
+  void    name##_free(type_T *); - returns a slot from name##_try.
+  size_t  name##_size(void);     - pool capacity in `type_T` units.
+
+_Note:_  this MACRO defines or declares code.
+
+_Symbol type:_ `macro`
+
+#### `FIO_STATIC_PAGE_ALLOC_DEF`
+
+```c
+#define FIO_STATIC_PAGE_ALLOC_DEF(extern, name, page_log, total_bytes)   \
+  FIO_ASSERT_STATIC((page_log) >= 0 &&   \
+                        (page_log) < sizeof(size_t) * CHAR_BIT &&   \
+                        ((size_t)1 << (page_log)) >= sizeof(size_t),   \
+                    "static page size must fit size_t and hold a word");   \
+  FIO_ASSERT_STATIC((total_bytes) >= (1ULL << ((page_log) + 2)) &&   \
+                        (total_bytes) <=   \
+                            SIZE_MAX - (((size_t)1 << (page_log)) - 1),   \
+                    "static arena size and page padding must be at least 4 "   \
+                    "pages long and fit size_t");   \
+  /* Static Memory Allocator State */   \
+  static struct {   \
+    fio_lock_line_s lock;   \
+    uint64_t bitmap[1 + ((((total_bytes) + ((1ULL << (page_log)) - 1)) >>   \
+                          (page_log)) >>   \
+                         6)];   \
+    uint8_t memory[(((total_bytes) + ((1ULL << (page_log)) - 1)) |   \
+                    ((1ULL << (page_log)) - 1))];   \
+  } name##___state;   \
+  /* Rounds up `bytes` to nearest number of pages. */   \
+  FIO_IFUNC size_t name##___pages(size_t bytes) {   \
+    return (bytes >> (page_log)) + !!(bytes & ((1ULL << (page_log)) - 1));   \
+  }   \
+  FIO_IFUNC size_t name##___pages_total(void) {   \
+    return (((total_bytes) + ((1ULL << (page_log)) - 1)) >> (page_log));   \
+  }   \
+  /* Returns the first page-aligned address in the static buffer. */   \
+  FIO_IFUNC uint8_t *name##___static_buffer(void) {   \
+    return name##___state.memory +   \
+           (((~(uintptr_t)name##___state.memory) + 1) &   \
+            ((1ULL << (page_log)) - 1));   \
+  }   \
+  /* Returns the page index of `mem`, or SIZE_MAX if outside the arena. */   \
+  FIO_IFUNC size_t name##___pos(void *mem) {   \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();   \
+    const uintptr_t address = (uintptr_t)mem;   \
+    const size_t capacity = name##___pages_total() << (page_log);   \
+    if (address < start || address - start >= capacity)   \
+      return SIZE_MAX;   \
+    return (size_t)(address - start) >> (page_log);   \
+  }   \
+  typedef struct {   \
+    size_t first;   \
+    size_t last;   \
+    uint64_t head;   \
+    uint64_t tail;   \
+  } name##___bitmap_info_s;   \
+  FIO_IFUNC name##___bitmap_info_s name##___bitmap_info(size_t at,   \
+                                                        size_t pages) {   \
+    const size_t end = at + pages - 1;   \
+    return (name##___bitmap_info_s){   \
+        .first = at >> 6,   \
+        .last = end >> 6,   \
+        .head = UINT64_MAX << (at & 63),   \
+        .tail = UINT64_MAX >> (63 - (end & 63)),   \
+    };   \
+  }   \
+  /* Returns the distance from `at` to the first free run, or SIZE_MAX. */   \
+  FIO_IFUNC size_t name##___next_available(size_t at, size_t pages) {   \
+    const size_t total = name##___pages_total();   \
+    if (!pages || at >= total || pages > total - at)   \
+      return SIZE_MAX;   \
+    const size_t original = at;   \
+    const size_t last_start = total - pages;   \
+    for (;;) {   \
+      name##___bitmap_info_s info = name##___bitmap_info(at, pages);   \
+      if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))   \
+        return SIZE_MAX;   \
+      size_t word = info.first;   \
+      uint64_t busy = name##___state.bitmap[word] & info.head;   \
+      if (info.first == info.last) {   \
+        /* Only bits shared by head and tail belong to this range. */   \
+        busy &= info.tail;   \
+      } else if (!busy) {   \
+        /* Every bit in an interior word belongs to this range. */   \
+        for (++word; word < info.last; ++word) {   \
+          busy = name##___state.bitmap[word];   \
+          if (busy)   \
+            break;   \
+        }   \
+        if (word == info.last)   \
+          busy = name##___state.bitmap[word] & info.tail;   \
+      }   \
+      if (!busy)   \
+        return at - original;   \
+      /* Skip past the highest occupied page found in this word. */   \
+      at = (word << 6) + fio_msb_index_unsafe(busy) + 1;   \
+      if (at > last_start)   \
+        return SIZE_MAX;   \
+    }   \
+  }   \
+  /* Attempt to occupy range, return error if unavailable (no allocation) */   \
+  FIO_IFUNC int name##___set_used(size_t at, size_t pages) {   \
+    int err = 0;   \
+    if (!pages || at >= name##___pages_total() ||   \
+        pages > name##___pages_total() - at)   \
+      return -1;   \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);   \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))   \
+      return -1;   \
+    /* single word fast path */   \
+    if (info.first == info.last) {   \
+      info.head &= info.tail;   \
+      fio_lock(&name##___state.lock.lock);   \
+      if ((name##___state.bitmap[info.first] & info.head))   \
+        err = -1;   \
+      else   \
+        name##___state.bitmap[info.first] |= info.head;   \
+      fio_unlock(&name##___state.lock.lock);   \
+      return err;   \
+    }   \
+    /* multi word test */   \
+    fio_lock(&name##___state.lock.lock);   \
+    if ((name##___state.bitmap[info.first] & info.head))   \
+      err = -1;   \
+    for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)   \
+      err -= !!name##___state.bitmap[wrd];   \
+    err -= !!(name##___state.bitmap[info.last] & info.tail);   \
+    if (!err) {   \
+      name##___state.bitmap[info.first] |= info.head;   \
+      for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)   \
+        name##___state.bitmap[wrd] = UINT64_MAX;   \
+      name##___state.bitmap[info.last] |= info.tail;   \
+    }   \
+    fio_unlock(&name##___state.lock.lock);   \
+    err = 0 - (!!err);   \
+    return err;   \
+  }   \
+  /* Clears range. Returns -1 if invalid or any requested bit was clear. */   \
+  FIO_SFUNC int name##___set_free(size_t at, size_t pages) {   \
+    int err = 0;   \
+    if (!pages || at >= name##___pages_total() ||   \
+        pages > name##___pages_total() - at)   \
+      return -1;   \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);   \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))   \
+      return -1;   \
+    if (info.first == info.last) {   \
+      info.head &= info.tail;   \
+      fio_lock(&name##___state.lock.lock);   \
+      err |= ((name##___state.bitmap[info.first] & info.head) != info.head);   \
+      name##___state.bitmap[info.first] &= ~info.head;   \
+      fio_unlock(&name##___state.lock.lock);   \
+      if (err)   \
+        errno = EBADF;   \
+      return err ? -1 : 0;   \
+    }   \
+    fio_lock(&name##___state.lock.lock);   \
+    err |= ((name##___state.bitmap[info.first] & info.head) != info.head);   \
+    name##___state.bitmap[info.first] &= ~info.head;   \
+    for (size_t wrd = info.first + 1; wrd < info.last; ++wrd) {   \
+      err |= (name##___state.bitmap[wrd] != UINT64_MAX);   \
+      name##___state.bitmap[wrd] = 0;   \
+    }   \
+    err |= ((name##___state.bitmap[info.last] & info.tail) != info.tail);   \
+    name##___state.bitmap[info.last] &= ~info.tail;   \
+    fio_unlock(&name##___state.lock.lock);   \
+    err = 0 - (!!err);   \
+    if (err)   \
+      errno = EBADF;   \
+    return err;   \
+  }   \
+  /** Resets the lock. Call in the child process after `fork`. */   \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(   \
+      void *is_null) {   \
+    (void)is_null;   \
+    name##___state.lock.lock = FIO_LOCK_INIT;   \
+  }   \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */   \
+  extern int name##_free(void *mem, size_t bytes) {   \
+    if (!mem)   \
+      return 0;   \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();   \
+    const uintptr_t address = (uintptr_t)mem;   \
+    const size_t capacity = name##___pages_total() << (page_log);   \
+    if (address < start || address - start >= capacity || !bytes ||   \
+        bytes > capacity - (size_t)(address - start)) {   \
+      errno = EINVAL;   \
+      return -1; /* ERROR: not our memory / not allocated */   \
+    }   \
+    const size_t at = (size_t)(address - start) >> (page_log);   \
+    bytes = name##___pages(bytes);   \
+    if (bytes > name##___pages_total() - at) {   \
+      errno = EINVAL;   \
+      return -1;   \
+    }   \
+    /* move pointer to page boundary if user didn't pass allocation root  */   \
+    mem = name##___static_buffer() + (at << (page_log));   \
+    /* zero out memory, mem is aligned, safe to de-reference. */   \
+    union {   \
+      void *ptr;   \
+      size_t *wrd;   \
+    } u = {.ptr = mem};   \
+    for (size_t pages = 0; pages < bytes; ++pages) {   \
+      const size_t offset = (pages << (page_log)) / sizeof(size_t);   \
+      for (size_t words = 0; words < ((1ULL << (page_log)) / sizeof(size_t));   \
+           ++words)   \
+        u.wrd[offset + words] = 0;   \
+    }   \
+    return name##___set_free(name##___pos(mem), bytes);   \
+  }   \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */   \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned) {   \
+    /* convert requested number of bytes to pages */   \
+    bytes = name##___pages(bytes);   \
+    /* isolate alignment's lowest bit */   \
+    aligned = (aligned & ((~aligned) + 1));   \
+    aligned = aligned < (1ULL << (page_log)) ? (1ULL << (page_log)) : aligned;   \
+    const uintptr_t aligned_head_mask = (aligned - 1);   \
+    const uintptr_t aligned_tail_mask = ~aligned_head_mask;   \
+    uint8_t *mem = name##___static_buffer();   \
+    if (!bytes)   \
+      return NULL;   \
+    if (aligned > ((total_bytes) >> 2)) {   \
+      errno = EINVAL;   \
+      return NULL;   \
+    }   \
+    if (bytes > (((total_bytes) >> (page_log)) >> 1)) {   \
+      errno = ENOMEM;   \
+      return NULL;   \
+    }   \
+    for (;;) {   \
+      size_t next = name##___next_available(name##___pos(mem), bytes);   \
+      if (next == SIZE_MAX) {   \
+        errno = ENOMEM;   \
+        return NULL;   \
+      }   \
+      mem += (next << (page_log));   \
+      if ((uintptr_t)mem > UINTPTR_MAX - aligned_head_mask) {   \
+        errno = ENOMEM;   \
+        return NULL;   \
+      }   \
+      mem = (uint8_t *)(((uintptr_t)mem + aligned_head_mask) &   \
+                        aligned_tail_mask);   \
+      if (name##___pos(mem) == SIZE_MAX) {   \
+        errno = ENOMEM;   \
+        return NULL;   \
+      }   \
+      if (name##___set_used(name##___pos(mem), bytes))   \
+        continue;   \
+      return mem;   \
+    }   \
+    return NULL;   \
+  }   \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */   \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,   \
+                                              size_t old_bytes,   \
+                                              size_t new_bytes,   \
+                                              size_t aligned_hint) {   \
+    old_bytes = name##___pages(old_bytes);   \
+    new_bytes = name##___pages(new_bytes);   \
+    if (new_bytes > (((total_bytes) >> (page_log)) >> 1)) {   \
+      errno = ENOMEM;   \
+      return NULL;   \
+    }   \
+    if (!old)   \
+      return name##_alloc((new_bytes << (page_log)), aligned_hint);   \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();   \
+    const uintptr_t address = (uintptr_t)old;   \
+    const size_t capacity = name##___pages_total() << (page_log);   \
+    if (address < start || address - start >= capacity || !old_bytes ||   \
+        old_bytes > ((capacity - (size_t)(address - start)) >> (page_log))) {   \
+      errno = EINVAL;   \
+      return NULL;   \
+    }   \
+    if (old_bytes == new_bytes) {   \
+      return old;   \
+    }   \
+    if (old_bytes < new_bytes) {   \
+      /* attempt to occupy adjacent pages, if success, return old */   \
+      if (!name##___set_used(   \
+              name##___pos((uint8_t *)old + (old_bytes << (page_log))),   \
+              new_bytes - old_bytes))   \
+        return old;   \
+      /* attempt to allocate, if success, copy and return new */   \
+      void *mem = name##_alloc(new_bytes << (page_log), aligned_hint);   \
+      if (!mem)   \
+        return NULL;   \
+      union {   \
+        void *ptr;   \
+        size_t *wrd;   \
+      } src = {.ptr = old}, dest = {.ptr = mem};   \
+      for (size_t pages = 0; pages < old_bytes; ++pages) {   \
+        const size_t offset = (pages << (page_log)) / sizeof(size_t);   \
+        for (size_t words = 0;   \
+             words < ((1ULL << (page_log)) / sizeof(size_t));   \
+             ++words)   \
+          dest.wrd[offset + words] = src.wrd[offset + words];   \
+      }   \
+      name##_free(old, (old_bytes << (page_log)));   \
+      return mem;   \
+    }   \
+    if (!new_bytes) {   \
+      name##_free(old, (old_bytes << (page_log)));   \
+      return NULL;   \
+    }   \
+    name##_free((uint8_t *)old + (new_bytes << (page_log)),   \
+                ((old_bytes - new_bytes) << (page_log)));   \
+    return old;   \
+  }
+```
+
+Defines a page allocator over a static arena of `total_bytes` bytes, using
+pages of `2^page_log` bytes. The arena must be at least four pages long.
+
+Generates `name_alloc`, `name_realloc`, `name_free` and `name_on_fork`.
 
 _Note:_  this MACRO defines or declares code.
 
@@ -487,7 +817,7 @@ _Symbol type:_ `macro`
 #### `FIO_VERSION_PATCH`
 
 ```c
-#define FIO_VERSION_PATCH 5
+#define FIO_VERSION_PATCH 6
 ```
 
 PATCH version: Bug fixes, minor features may be added.
@@ -584,6 +914,30 @@ _Symbol type:_ `macro`
 ```
 
 iMap and Map allocation size warning (log2), 24 == 16Mb.
+
+_Symbol type:_ `macro`
+
+#### `FIO_MEM_BYTES2PAGES`
+
+```c
+#define FIO_MEM_BYTES2PAGES(size)   \
+  ((size > (SIZE_MAX - ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)))   \
+       ? size   \
+       : (((size_t)(size) + ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)) &   \
+          ((~(size_t)0) << FIO_MEM_PAGE_SIZE_LOG)))
+```
+
+Round number of bytes up to a page sized block.
+
+_Symbol type:_ `macro`
+
+#### `FIO_CACHE_LINE_SIZE`
+
+```c
+#define FIO_CACHE_LINE_SIZE __GCC_DESTRUCTIVE_SIZE
+```
+
+Number of bytes per CPU Cache Line on this machine (most likely).
 
 _Symbol type:_ `macro`
 
@@ -874,6 +1228,16 @@ Converts a macro's content to a string literal.
 
 _Symbol type:_ `macro`
 
+#### `FIO_MACRO_CAT`
+
+```c
+#define FIO_MACRO_CAT(a, b) FIO___MACRO_CAT_STEP2(a, b)
+```
+
+Concatenates two macros.
+
+_Symbol type:_ `macro`
+
 #### `FIO_NAME`
 
 ```c
@@ -1029,17 +1393,7 @@ _Symbol type:_ `macro`
 #define FIO_LOCK_INIT 0
 ```
 
-Initialization value for a spin lock.
-
-_Symbol type:_ `macro`
-
-#### `FIO_LOCK_SUBLOCK`
-
-```c
-#define FIO_LOCK_SUBLOCK(sub) ((uint8_t)(1U) << ((sub)&7))
-```
-
-A numbered sub-lock index, must be less than 8. Zero == the master lock.
+Initialization value for a spin lock (`fio_lock_i`).
 
 _Symbol type:_ `macro`
 
@@ -1050,6 +1404,27 @@ _Symbol type:_ `macro`
 ```
 
 Default slot count used by selected internal static allocators.
+
+_Symbol type:_ `macro`
+
+#### `FIO_STATIC_PAGE_ALLOC_DEC`
+
+```c
+#define FIO_STATIC_PAGE_ALLOC_DEC(extern, name, page_log, total_bytes)   \
+  /** Resets the lock. Call in the child process after `fork`. */   \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(void *is_null);   \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */   \
+  extern int name##_free(void *mem, size_t bytes);   \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */   \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned);   \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */   \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,   \
+                                              size_t old_bytes,   \
+                                              size_t new_bytes,   \
+                                              size_t aligned_hint);
+```
+
+Declares the functions defined by `FIO_STATIC_PAGE_ALLOC_DEF`.
 
 _Symbol type:_ `macro`
 
@@ -3863,15 +4238,47 @@ _Symbol type:_ `macro`
 
 _Symbol type:_ `macro`
 
+#### `FIO_MEM_SYS_STATIC_SIZE_LOG`
+
+```c
+#define FIO_MEM_SYS_STATIC_SIZE_LOG 28
+```
+
+Fixed backend capacity log2 (28 == 256 MiB), excluding bitmap/page padding.
+Used only with FIO_MEM_SYS_FORCE_STATIC or without a native backend.
+Must be at least FIO_MEM_PAGE_SIZE_LOG + 2 (4 pages).
+
+_Symbol type:_ `macro`
+
 ### Types
 
 #### `fio_lock_i`
 
 ```c
-typedef volatile unsigned char fio_lock_i
+typedef volatile size_t fio_lock_i
 ```
 
 A spin lock type, must be initialized to `FIO_LOCK_INIT` before use.
+
+_Symbol type:_ `type`
+
+#### `fio_lock_line_s`
+
+```c
+typedef struct {
+FIO_ALIGN(FIO_CACHE_LINE_SIZE) fio_lock_i lock;
+uint8_t pad___[FIO_CACHE_LINE_SIZE - sizeof(fio_lock_i)];
+} fio_lock_line_s
+```
+
+A spin lock (`.lock`) that fills a whole, aligned, cache line.
+
+Use for global / static locks, so threads waiting for the lock don't steal
+the cache line of nearby data. Initialize with `{FIO_LOCK_INIT}` (or leave
+static storage zeroed) and pass `&x.lock` to the lock functions.
+
+Only use where the alignment is honored (static storage), embed a plain
+`fio_lock_i` in heap allocated structures.
 
 _Symbol type:_ `type`
 
@@ -4086,11 +4493,24 @@ _Symbol type:_ `macro`
 ```c
 #define fio_atomic_load(dest, p_obj)   \
   do {   \
-    dest = __atomic_load_n((p_obj), __ATOMIC_SEQ_CST);   \
+    dest = __atomic_load_n((p_obj), __ATOMIC_ACQUIRE);   \
   } while (0)
 ```
 
-An atomic load operation, returns value in pointer.
+An atomic (acquire) load operation, returns value in pointer.
+
+_Note:_ this may be a macro only / macro wrapper for a function.
+
+_Symbol type:_ `macro`
+
+#### `fio_atomic_store`
+
+```c
+#define fio_atomic_store(p_obj, value)   \
+  __atomic_store_n((p_obj), (value), __ATOMIC_RELEASE)
+```
+
+An atomic (release) store operation, no return value.
 
 _Note:_ this may be a macro only / macro wrapper for a function.
 
@@ -4240,90 +4660,23 @@ _Note:_ this may be a macro only / macro wrapper for a function.
 
 _Symbol type:_ `macro`
 
-#### `fio_trylock_group`
+#### `fio_is_locked`
 
 ```c
-inline uint8_t fio_trylock_group(fio_lock_i *lock, uint8_t group)
+inline bool fio_is_locked(fio_lock_i *lock)
 ```
 
-Tries to lock a group of sublocks.
-
-Combine a number of sublocks using OR (`|`) and the FIO_LOCK_SUBLOCK(i)
-macro. i.e.:
-
-```c
-if(!fio_trylock_group(&lock,
-                      FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2))) {
-   // act in lock
-}
-fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2)));
-```
-
-Returns 0 on success and non-zero on failure.
-
-_Symbol type:_ `function`
-
-#### `fio_lock_group`
-
-```c
-inline void fio_lock_group(fio_lock_i *lock, uint8_t group)
-```
-
-Busy waits for a group lock to become available - not recommended.
-
-See `fio_trylock_group` for details.
-
-_Symbol type:_ `function`
-
-#### `fio_unlock_group`
-
-```c
-inline void fio_unlock_group(fio_lock_i *lock, uint8_t group)
-```
-
-Unlocks a sublock group, no matter which thread owns which sublock.
-
-_Symbol type:_ `function`
-
-#### `fio_trylock_full`
-
-```c
-inline uint8_t fio_trylock_full(fio_lock_i *lock)
-```
-
-Tries to lock all sublocks. Returns 0 on success and 1 on failure.
-
-_Symbol type:_ `function`
-
-#### `fio_lock_full`
-
-```c
-inline void fio_lock_full(fio_lock_i *lock)
-```
-
-Busy waits for all sub lock to become available - not recommended.
-
-_Symbol type:_ `function`
-
-#### `fio_unlock_full`
-
-```c
-inline void fio_unlock_full(fio_lock_i *lock)
-```
-
-Unlocks all sub locks, no matter which thread owns the lock.
+Returns 1 if the lock is locked, 0 otherwise.
 
 _Symbol type:_ `function`
 
 #### `fio_trylock`
 
 ```c
-inline uint8_t fio_trylock(fio_lock_i *lock)
+inline FIO___TSAN_AVOID bool fio_trylock(fio_lock_i *lock)
 ```
 
-Tries to acquire the default lock (sublock 0).
-
-Returns 0 on success and 1 on failure.
+Tries to lock a spinlock. Returns 0 on success and 1 on failure.
 
 _Symbol type:_ `function`
 
@@ -4333,37 +4686,17 @@ _Symbol type:_ `function`
 inline void fio_lock(fio_lock_i *lock)
 ```
 
-Busy waits for the default lock to become available - not recommended.
+Busy waits for the lock to become available - avoid long waits.
 
 _Symbol type:_ `function`
 
 #### `fio_unlock`
 
 ```c
-inline void fio_unlock(fio_lock_i *lock)
+inline bool fio_unlock(fio_lock_i *lock)
 ```
 
-Unlocks the default lock, no matter which thread owns the lock.
-
-_Symbol type:_ `function`
-
-#### `fio_is_locked`
-
-```c
-inline uint8_t fio_is_locked(fio_lock_i *lock)
-```
-
-Returns 1 if the lock is locked, 0 otherwise.
-
-_Symbol type:_ `function`
-
-#### `fio_is_group_locked`
-
-```c
-inline uint8_t fio_is_group_locked(fio_lock_i *lock, uint8_t group)
-```
-
-Returns 1 if the lock is locked, 0 otherwise.
+Unlocks a spinlock. Returns non-zero if lock wasn't locked.
 
 _Symbol type:_ `function`
 
@@ -18825,6 +19158,45 @@ Decodes the first UTF-8 char at `str` and returns its code point value.
 
 _Symbol type:_ `function`
 
+#### `fio_mem_sys_alloc`
+
+```c
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log)
+```
+
+Allocates zeroed, page-aligned system memory (`bytes` rounded up to pages).
+
+`alignment_log` requests `2^alignment_log` alignment (0 to 24; 0 means page).
+
+Returns NULL if `bytes` is 0 or on failure (sets `errno`).
+
+_Symbol type:_ `function`
+
+#### `fio_mem_sys_realloc`
+
+```c
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem, size_t old_len, size_t new_len, uint8_t alignment_log)
+```
+
+Resizes memory from `fio_mem_sys_alloc`, keeping its existing data.
+
+`old_len` must be the length used to allocate `mem`. A NULL `mem` allocates;
+a zero `new_len` frees and returns NULL.
+
+Returns the (possibly moved) memory, or NULL on failure, leaving `mem` valid.
+
+_Symbol type:_ `function`
+
+#### `fio_mem_sys_free`
+
+```c
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes)
+```
+
+Frees memory from `fio_mem_sys_alloc`; `bytes` must be its current length.
+
+_Symbol type:_ `function`
+
 -----------------------------------------------------
 
 ## <a id="fio-stl-001-header-h"></a> `./fio-stl/001 header.h`
@@ -20098,6 +20470,26 @@ _Symbol type:_ `macro`
     while (a->w && !is_valid_fn((a->ary + a->w - 1)))   \
       --a->w;   \
     return 0;   \
+  }   \
+  /** Removes and returns an object. Returns all zeros on error/missing. */   \
+  FIO_IFUNC array_type FIO_NAME(array_name,   \
+                                extract)(FIO_NAME(array_name, s) * a,   \
+                                         array_type obj) {   \
+    array_type old = (array_type){0};   \
+    array_type zeroed_ = (array_type){0};   \
+    if (!a || !is_valid_fn((&obj)) || is_valid_fn((&zeroed_)))   \
+      return old;   \
+    FIO_NAME(array_name, seeker_s) s = FIO_NAME(array_name, seek)(a, &obj);   \
+    if (s.pos >= a->w)   \
+      return old;   \
+    old = a->ary[s.pos];   \
+    a->ary[s.pos] = zeroed_;   \
+    FIO_NAME(array_name, imap)(a)[s.ipos] = (imap_type)(~(imap_type)0);   \
+    --a->count;   \
+    if (!is_valid_fn((&zeroed_)))   \
+      while (a->w && !is_valid_fn((a->ary + a->w - 1)))   \
+        --a->w;   \
+    return old;   \
   }
 ```
 
@@ -23611,7 +24003,7 @@ _Symbol type:_ `function`
 
 ## <a id="fio-stl-010-mem-h"></a> `./fio-stl/010 mem.h`
 
-50 public symbols.
+47 public symbols.
 
 ### Macros
 
@@ -23801,42 +24193,6 @@ _Symbol type:_ `macro`
 
 ```c
 #define FIO_MEMORY_ALLOC_LIMIT FIO_MEMORY_BIG_ALLOC_LIMIT
-```
-
-
-
-_Symbol type:_ `macro`
-
-#### `FIO_MEM_BYTES2PAGES`
-
-```c
-#define FIO_MEM_BYTES2PAGES(size)   \
-  ((size > (SIZE_MAX - ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)))   \
-       ? size   \
-       : (((size_t)(size) + ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)) &   \
-          ((~(size_t)0) << FIO_MEM_PAGE_SIZE_LOG)))
-```
-
-
-
-_Symbol type:_ `macro`
-
-#### `FIO_PAGE_ALIGN`
-
-```c
-#define FIO_PAGE_ALIGN   \
-  __attribute__((assume_aligned((1UL << FIO_MEM_PAGE_SIZE_LOG))))
-```
-
-
-
-_Symbol type:_ `macro`
-
-#### `FIO_PAGE_ALIGN_NEW`
-
-```c
-#define FIO_PAGE_ALIGN_NEW   \
-  __attribute__((malloc, assume_aligned((1UL << FIO_MEM_PAGE_SIZE_LOG))))
 ```
 
 
@@ -24214,6 +24570,332 @@ in addition to the returned value.
 NOTE: when the custom allocator is bypassed (`FIO_MEMORY_DISABLE`), the
 system allocator exposes no rounding guarantee and `minimum_bytes` is
 returned unchanged.
+
+_Symbol type:_ `function`
+
+-----------------------------------------------------
+
+## <a id="fio-stl-011-queue-h"></a> `./fio-stl/011 queue.h`
+
+25 public symbols.
+
+### Macros
+
+#### `FIO_QUEUE_RESERVED_TASK_COUNT`
+
+```c
+#define FIO_QUEUE_RESERVED_TASK_COUNT 524288
+```
+
+The maximum number of tasks the queue could hold.
+
+_Symbol type:_ `macro`
+
+#### `FIO_QUEUE_DYNAMIC_ALLOC`
+
+```c
+#define FIO_QUEUE_DYNAMIC_ALLOC 1
+```
+
+
+
+_Symbol type:_ `macro`
+
+#### `FIO_QUEUE_STATIC_INIT`
+
+```c
+#define FIO_QUEUE_STATIC_INIT(queue)   \
+  { .consumers = FIO_LIST_INIT((queue).consumers), }
+```
+
+May be used to initialize global, static memory, queues.
+
+_Symbol type:_ `macro`
+
+#### `FIO_TIMER_QUEUE_INIT`
+
+```c
+#define FIO_TIMER_QUEUE_INIT   \
+  { .lock = ((fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT) }
+```
+
+
+
+_Symbol type:_ `macro`
+
+### Types
+
+#### `fio_queue_task_s`
+
+```c
+typedef struct {
+/** The function to call */
+void (*fn)(void *udata1, void *udata2);
+/** Opaque user data pointer */
+void *udata1;
+/** Opaque user data pointer */
+void *udata2;
+} fio_queue_task_s
+```
+
+Task information
+
+_Symbol type:_ `type`
+
+#### `fio_queue_s`
+
+```c
+typedef struct {
+struct {
+/** Head / Tail lock. */
+fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
+/** Current block (block[0].udata1 links to the next block). */
+fio_queue_task_s *volatile tasks;
+/** Index of the last pushed (head, release) / popped (tail) task. */
+volatile size_t pos;
+char padding___[FIO_CACHE_LINE_SIZE -
+(sizeof(size_t) + sizeof(fio_queue_task_s *))];
+} head, tail;
+/** Global lock (consumer list) */
+fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
+/** linked lists of consumer threads. */
+FIO_LIST_NODE consumers;
+/** Workers waiting (or about to wait) on a group condition variable. */
+volatile size_t sleepers;
+} fio_queue_s
+```
+
+The queue object - should be considered opaque (or, at least, read only).
+
+_Symbol type:_ `type`
+
+#### `fio_timer_queue_s`
+
+```c
+typedef struct {
+FIO___LOCK_TYPE lock;
+fio___timer_event_s *next;
+} fio_timer_queue_s
+```
+
+
+
+_Symbol type:_ `type`
+
+#### `fio_timer_schedule_args_s`
+
+```c
+typedef struct {
+/** The timer function. If it returns a non-zero value, the timer stops. */
+int (*fn)(void *, void *);
+/** Opaque user data. */
+void *udata1;
+/** Opaque user data. */
+void *udata2;
+/** Called when the timer is done (finished). */
+void (*on_finish)(void *, void *);
+/** Timer interval, in milliseconds. */
+uint32_t every;
+/** The number of times the timer should be performed. -1 == infinity. */
+int32_t repetitions;
+/** Millisecond at which to start. If missing, filled automatically. */
+int64_t start_at;
+} fio_timer_schedule_args_s
+```
+
+
+
+_Symbol type:_ `type`
+
+### Functions
+
+#### `fio_queue_init`
+
+```c
+inline void fio_queue_init(fio_queue_s *q)
+```
+
+Initializes a fio_queue_s object.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_destroy`
+
+```c
+void fio_queue_destroy(fio_queue_s *q)
+```
+
+Destroys a queue and re-initializes it, after freeing any used resources.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_push`
+
+```c
+int fio_queue_push(fio_queue_s *q, fio_queue_task_s task)
+```
+
+Pushes a task to the queue. Returns -1 on error.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_push`
+
+```c
+#define fio_queue_push(q, ...)   \
+  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
+```
+
+Pushes a task to the queue, offering named arguments for the task.
+Returns -1 on error.
+
+_Note:_ this may be a macro only / macro wrapper for a function.
+
+_Symbol type:_ `macro`
+
+#### `fio_queue_perform_try`
+
+```c
+int fio_queue_perform_try(fio_queue_s *q)
+```
+
+Tries to perform a task from the queue. Returns -1 if no task performed.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_perform`
+
+```c
+int fio_queue_perform(fio_queue_s *q)
+```
+
+Performs a task from the queue. Returns -1 on error (queue empty).
+
+_Symbol type:_ `function`
+
+#### `fio_queue_perform_all`
+
+```c
+void fio_queue_perform_all(fio_queue_s *q)
+```
+
+Performs all tasks in the queue.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_is_empty`
+
+```c
+inline bool fio_queue_is_empty(fio_queue_s *q)
+```
+
+returns true if the queue appears empty.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_workers_add`
+
+```c
+int fio_queue_workers_add(fio_queue_s *q, size_t count)
+```
+
+Adds worker / consumer threads to perform the jobs in the queue.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_workers_stop`
+
+```c
+size_t fio_queue_workers_stop(fio_queue_s *q)
+```
+
+Signals all worker threads to stop performing tasks and terminate.
+
+Returns the number of worker groups signaled. Does NOT wait and does NOT
+promise that pending tasks are performed.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_workers_join`
+
+```c
+void fio_queue_workers_join(fio_queue_s *q)
+```
+
+Signals all worker threads to stop, waiting for them to complete.
+
+If the queue had workers, pending tasks are performed before returning.
+
+_Symbol type:_ `function`
+
+#### `fio_queue_workers_wake`
+
+```c
+void fio_queue_workers_wake(fio_queue_s *q)
+```
+
+Wakes a worker per group (woken workers wake others while tasks remain).
+
+_Symbol type:_ `function`
+
+#### `fio_timer_schedule`
+
+```c
+void fio_timer_schedule(fio_timer_queue_s *timer_queue, fio_timer_schedule_args_s args)
+```
+
+Adds a time-bound event to the timer queue.
+
+_Symbol type:_ `function`
+
+#### `fio_timer_schedule`
+
+```c
+#define fio_timer_schedule(timer_queue, ...)   \
+  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
+```
+
+A MACRO allowing named arguments to be used. See fio_timer_schedule_args_s.
+
+_Note:_ this may be a macro only / macro wrapper for a function.
+
+_Symbol type:_ `macro`
+
+#### `fio_timer_push2queue`
+
+```c
+size_t fio_timer_push2queue(fio_queue_s *queue, fio_timer_queue_s *timer_queue, int64_t now_in_milliseconds)
+```
+
+Pushes due events from the timer queue to an event queue.
+
+_Symbol type:_ `function`
+
+#### `fio_timer_next_at`
+
+```c
+inline int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue)
+```
+
+
+
+_Symbol type:_ `function`
+
+#### `fio_timer_destroy`
+
+```c
+void fio_timer_destroy(fio_timer_queue_s *timer_queue)
+```
+
+Clears any waiting timer bound tasks.
+
+NOTE:
+
+The timer queue must NEVER be freed when there's a chance that timer tasks
+are waiting to be performed in a `fio_queue_s`.
+
+This is due to the fact that the tasks may try to reschedule themselves (if
+they repeat).
 
 _Symbol type:_ `function`
 
@@ -26414,366 +27096,6 @@ _Symbol type:_ `function`
 
 -----------------------------------------------------
 
-## <a id="fio-stl-102-queue-h"></a> `./fio-stl/102 queue.h`
-
-28 public symbols.
-
-### Macros
-
-#### `FIO_QUEUE_TASKS_PER_ALLOC`
-
-```c
-#define FIO_QUEUE_TASKS_PER_ALLOC 338
-```
-
-
-
-_Symbol type:_ `macro`
-
-#### `FIO_QUEUE_STATIC_INIT`
-
-```c
-#define FIO_QUEUE_STATIC_INIT(queue)   \
-  {   \
-    .r = &(queue).mem, .w = &(queue).mem,   \
-    .lock = (fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT,   \
-    .consumers = FIO_LIST_INIT((queue).consumers),   \
-  }
-```
-
-May be used to initialize global, static memory, queues.
-
-_Symbol type:_ `macro`
-
-#### `FIO_TIMER_QUEUE_INIT`
-
-```c
-#define FIO_TIMER_QUEUE_INIT   \
-  { .lock = ((fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT) }
-```
-
-
-
-_Symbol type:_ `macro`
-
-### Types
-
-#### `fio_queue_task_s`
-
-```c
-typedef struct {
-/** The function to call */
-void (*fn)(void *, void *);
-/** User opaque data */
-void *udata1;
-/** User opaque data */
-void *udata2;
-} fio_queue_task_s
-```
-
-Task information
-
-_Symbol type:_ `type`
-
-#### `fio_queue_s`
-
-```c
-typedef struct {
-/** task read pointer. */
-fio___task_ring_s *r;
-/** task write pointer. */
-fio___task_ring_s *w;
-/** the number of tasks waiting to be performed. */
-uint32_t count;
-/** global queue lock. */
-FIO___LOCK_TYPE lock;
-/** linked lists of consumer threads. */
-FIO_LIST_NODE consumers;
-/** main ring buffer associated with the queue. */
-fio___task_ring_s mem;
-} fio_queue_s
-```
-
-The queue object - should be considered opaque (or, at least, read only).
-
-_Symbol type:_ `type`
-
-#### `fio_timer_queue_s`
-
-```c
-typedef struct {
-fio___timer_event_s *next;
-FIO___LOCK_TYPE lock;
-} fio_timer_queue_s
-```
-
-
-
-_Symbol type:_ `type`
-
-#### `fio_timer_schedule_args_s`
-
-```c
-typedef struct {
-/** The timer function. If it returns a non-zero value, the timer stops. */
-int (*fn)(void *, void *);
-/** Opaque user data. */
-void *udata1;
-/** Opaque user data. */
-void *udata2;
-/** Called when the timer is done (finished). */
-void (*on_finish)(void *, void *);
-/** Timer interval, in milliseconds. */
-uint32_t every;
-/** The number of times the timer should be performed. -1 == infinity. */
-int32_t repetitions;
-/** Millisecond at which to start. If missing, filled automatically. */
-int64_t start_at;
-} fio_timer_schedule_args_s
-```
-
-
-
-_Symbol type:_ `type`
-
-### Functions
-
-#### `fio_queue_init`
-
-```c
-inline void fio_queue_init(fio_queue_s *q)
-```
-
-Initializes a fio_queue_s object.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_destroy`
-
-```c
-void fio_queue_destroy(fio_queue_s *q)
-```
-
-Destroys a queue and re-initializes it, after freeing any used resources.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_new`
-
-```c
-fio_queue_s *fio_queue_new(void)
-```
-
-Creates a new queue object (allocated on the heap).
-
-_Symbol type:_ `function`
-
-#### `fio_queue_free`
-
-```c
-void fio_queue_free(fio_queue_s *q)
-```
-
-Frees a queue object after calling fio_queue_destroy.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_push`
-
-```c
-int fio_queue_push(fio_queue_s *q, fio_queue_task_s task)
-```
-
-Pushes a task to the queue. Returns -1 on error.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_push`
-
-```c
-#define fio_queue_push(q, ...)   \
-  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
-```
-
-Pushes a task to the queue, offering named arguments for the task.
-Returns -1 on error.
-
-_Note:_ this may be a macro only / macro wrapper for a function.
-
-_Symbol type:_ `macro`
-
-#### `fio_queue_push_urgent`
-
-```c
-int fio_queue_push_urgent(fio_queue_s *q, fio_queue_task_s task)
-```
-
-Pushes a task to the head of the queue. Returns -1 on error (no memory).
-
-_Symbol type:_ `function`
-
-#### `fio_queue_push_urgent`
-
-```c
-#define fio_queue_push_urgent(q, ...)   \
-  fio_queue_push_urgent((q), (fio_queue_task_s){__VA_ARGS__})
-```
-
-Pushes a task to the queue, offering named arguments for the task.
-Returns -1 on error.
-
-_Note:_ this may be a macro only / macro wrapper for a function.
-
-_Symbol type:_ `macro`
-
-#### `fio_queue_pop`
-
-```c
-fio_queue_task_s fio_queue_pop(fio_queue_s *q)
-```
-
-Pops a task from the queue (FIFO). Returns a NULL task on error.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_perform`
-
-```c
-int fio_queue_perform(fio_queue_s *q)
-```
-
-Performs a task from the queue. Returns -1 on error (queue empty).
-
-_Symbol type:_ `function`
-
-#### `fio_queue_perform_all`
-
-```c
-void fio_queue_perform_all(fio_queue_s *q)
-```
-
-Performs all tasks in the queue.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_count`
-
-```c
-inline uint32_t fio_queue_count(fio_queue_s *q)
-```
-
-returns the number of tasks in the queue.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_workers_add`
-
-```c
-int fio_queue_workers_add(fio_queue_s *q, size_t count)
-```
-
-Adds worker / consumer threads to perform the jobs in the queue.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_workers_stop`
-
-```c
-size_t fio_queue_workers_stop(fio_queue_s *q)
-```
-
-Signals all worker threads to stop performing tasks and terminate.
-
-Returns the number of worker groups signaled. Does NOT wait and does NOT
-promise that pending tasks are performed.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_workers_join`
-
-```c
-void fio_queue_workers_join(fio_queue_s *q)
-```
-
-Signals all worker threads to stop, waiting for them to complete.
-
-If the queue had workers, pending tasks are performed before returning.
-
-_Symbol type:_ `function`
-
-#### `fio_queue_workers_wake`
-
-```c
-void fio_queue_workers_wake(fio_queue_s *q)
-```
-
-Signals all worker threads to go back to work (new tasks added).
-
-_Symbol type:_ `function`
-
-#### `fio_timer_schedule`
-
-```c
-void fio_timer_schedule(fio_timer_queue_s *timer_queue, fio_timer_schedule_args_s args)
-```
-
-Adds a time-bound event to the timer queue.
-
-_Symbol type:_ `function`
-
-#### `fio_timer_schedule`
-
-```c
-#define fio_timer_schedule(timer_queue, ...)   \
-  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
-```
-
-A MACRO allowing named arguments to be used. See fio_timer_schedule_args_s.
-
-_Note:_ this may be a macro only / macro wrapper for a function.
-
-_Symbol type:_ `macro`
-
-#### `fio_timer_push2queue`
-
-```c
-size_t fio_timer_push2queue(fio_queue_s *queue, fio_timer_queue_s *timer_queue, int64_t now_in_milliseconds)
-```
-
-Pushes due events from the timer queue to an event queue.
-
-_Symbol type:_ `function`
-
-#### `fio_timer_next_at`
-
-```c
-inline int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue)
-```
-
-
-
-_Symbol type:_ `function`
-
-#### `fio_timer_destroy`
-
-```c
-void fio_timer_destroy(fio_timer_queue_s *timer_queue)
-```
-
-Clears any waiting timer bound tasks.
-
-NOTE:
-
-The timer queue must NEVER be freed when there's a chance that timer tasks
-are waiting to be performed in a `fio_queue_s`.
-
-This is due to the fact that the tasks may try to reschedule themselves (if
-they repeat).
-
-_Symbol type:_ `function`
-
------------------------------------------------------
-
 ## <a id="fio-stl-102-stream-h"></a> `./fio-stl/102 stream.h`
 
 16 public symbols.
@@ -28653,12 +28975,15 @@ int fio_p384_keypair(uint8_t secret_key[48], uint8_t public_key[97])
 
 Generates a random P-384 keypair.
 
+Draws random scalars (secure source, falling back to `fio_rand_bytes`)
+until one is in [1, n-1], at most 100 draws.
+
 **Parameters:**
 - `secret_key` - Output: 48-byte secret key (scalar, big-endian)
 - `public_key` - Output: 97-byte uncompressed public key (0x04 || x || y)
 
 **Returns:**
-- 0 on success, -1 on failure
+- 0 on success, -1 on NULL arguments or after 100 out-of-range draws (a broken random source); `secret_key` is then zeroed.
 
 _Symbol type:_ `function`
 
@@ -28666,7 +28991,7 @@ _Symbol type:_ `function`
 
 ## <a id="fio-stl-155-der-h"></a> `./fio-stl/155 der.h`
 
-18 public symbols.
+20 public symbols.
 
 ### Types
 
@@ -29042,6 +29367,26 @@ For context-specific tags, returns the context number.
 
 _Symbol type:_ `function`
 
+#### `fio_der_oid_value`
+
+```c
+inline fio_u128 fio_der_oid_value(const fio_der_element_s *elem)
+```
+
+Build OID value from element. Build ONCE per element, then test against any number of constants. Invalid/oversized -> all 0xFF (never matches a valid value: byte 15 would be 0xFF, not < = 15).
+
+_Symbol type:_ `function`
+
+#### `fio_der_oid_eq`
+
+```c
+inline int fio_der_oid_eq(fio_u128 a, fio_u128 b)
+```
+
+Exact compare: two u64 lane ==. No len field, no memcmp, no call. Endianness-agnostic (both sides built from identical byte layouts).
+
+_Symbol type:_ `function`
+
 -----------------------------------------------------
 
 ## <a id="fio-stl-155-rsa-h"></a> `./fio-stl/155 rsa.h`
@@ -29241,6 +29586,180 @@ This implementation uses:
 
 **Returns:**
 - 0 on success, -1 on error (invalid input or key, failed self-check)
+
+_Symbol type:_ `function`
+
+-----------------------------------------------------
+
+## <a id="fio-stl-156-mldsa-h"></a> `./fio-stl/156 mldsa.h`
+
+11 public symbols.
+
+### Macros
+
+#### `FIO_MLDSA44_PUBLICKEYBYTES`
+
+```c
+#define FIO_MLDSA44_PUBLICKEYBYTES 1312
+```
+
+ML-DSA-44 encoded public key length in bytes.
+
+_Symbol type:_ `macro`
+
+#### `FIO_MLDSA44_SECRETKEYBYTES`
+
+```c
+#define FIO_MLDSA44_SECRETKEYBYTES 2560
+```
+
+ML-DSA-44 encoded secret (private) key length in bytes.
+
+_Symbol type:_ `macro`
+
+#### `FIO_MLDSA44_SIGBYTES`
+
+```c
+#define FIO_MLDSA44_SIGBYTES 2420
+```
+
+ML-DSA-44 encoded signature length in bytes.
+
+_Symbol type:_ `macro`
+
+#### `FIO_MLDSA44_SEEDBYTES`
+
+```c
+#define FIO_MLDSA44_SEEDBYTES 32
+```
+
+ML-DSA key generation seed length in bytes.
+
+_Symbol type:_ `macro`
+
+#### `FIO_MLDSA_CONTEXT_MAX`
+
+```c
+#define FIO_MLDSA_CONTEXT_MAX 255
+```
+
+Maximum ML-DSA context string length in bytes.
+
+_Symbol type:_ `macro`
+
+### Types
+
+#### `fio_mldsa_msg_s`
+
+```c
+typedef struct {
+/** The message (NULL allowed only when its length is zero). */
+fio_ubuf_info_s msg;
+/** The context string, up to FIO_MLDSA_CONTEXT_MAX bytes. */
+fio_ubuf_info_s ctx;
+} fio_mldsa_msg_s
+```
+
+A borrowed, read-only message and context string for ML-DSA.
+
+_Symbol type:_ `type`
+
+### Functions
+
+#### `fio_mldsa44_keypair`
+
+```c
+int fio_mldsa44_keypair(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES], uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES])
+```
+
+Generates an ML-DSA-44 key pair (FIPS 204 Algorithm 1) from a fresh random
+32 byte seed (`fio_rand_bytes_secure`, falling back to `fio_rand_bytes`).
+
+Returns 0 on success. Returns -1 when an argument is NULL; on failure each
+non-NULL output is zeroed.
+`pk` and `sk` must not overlap.
+
+_Symbol type:_ `function`
+
+#### `fio_mldsa44_keypair_derand`
+
+```c
+int fio_mldsa44_keypair_derand( uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES], uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES], const uint8_t seed[FIO_MLDSA44_SEEDBYTES])
+```
+
+Derives an ML-DSA-44 key pair from a 32 byte seed (FIPS 204 Algorithm 6,
+ML-DSA.KeyGen_internal). The same seed always yields the same key pair.
+
+Returns 0 on success. Returns -1 when an argument is NULL; on failure each
+non-NULL output is zeroed.
+`pk`, `sk` and `seed` must not overlap. The seed is secret key material.
+
+_Symbol type:_ `function`
+
+#### `fio_mldsa44_public_key`
+
+```c
+int fio_mldsa44_public_key(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES], const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES])
+```
+
+Derives the public key of an ML-DSA-44 expanded secret key (`skEncode`
+form, 2560 bytes) and checks the key's t0 / tr consistency.
+
+Uses the FIPS 204 Algorithm 6 steps on the decoded key: rejects s1 / s2
+coefficients outside [-2, 2], recomputes t = NTT^-1(ExpandA(rho) o NTT(s1))
++ s2, (t1, t0') = Power2Round(t) and pk = pkEncode(rho, t1), then requires
+t0' == t0 and H(pk, 64) == tr.
+
+This is not full key validation: K and the originating seed cannot be
+checked from the expanded key, so a key with a replaced K still passes.
+When the seed is available, regenerate with `fio_mldsa44_keypair_derand`
+and compare instead (RFC 9881 Section 8.2).
+
+Returns 0 on success. Returns -1 when an argument is NULL or when the key
+fails a check; on failure a non-NULL `pk` is zeroed. `pk` and `sk` must
+not overlap.
+
+_Symbol type:_ `function`
+
+#### `fio_mldsa44_sign`
+
+```c
+int fio_mldsa44_sign(uint8_t sig[FIO_MLDSA44_SIGBYTES], const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES], fio_mldsa_msg_s m)
+```
+
+Signs the message and context string in `m` with pure ML-DSA-44 (FIPS 204
+Algorithm 2, hedged: 32 fresh random bytes from `fio_rand_bytes_secure`,
+falling back to `fio_rand_bytes`).
+
+Returns 0 on success. Returns -1 when `sig` or `sk` is NULL, when a view
+holds a NULL buffer with a non-zero length, when the context exceeds
+FIO_MLDSA_CONTEXT_MAX bytes, when `sk` holds an s1 / s2 coefficient outside
+[-2, 2], or when 1024 attempts all fail (practically unreachable). On
+failure a non-NULL `sig` is zeroed.
+
+`sig` must not overlap `sk`, the message or the context. Repeated calls
+normally produce different (equally valid) signatures for the same input.
+
+_Symbol type:_ `function`
+
+#### `fio_mldsa44_verify`
+
+```c
+int fio_mldsa44_verify(fio_ubuf_info_s sig, const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES], fio_mldsa_msg_s m)
+```
+
+Verifies a pure ML-DSA-44 signature (FIPS 204 Algorithm 3) over the message
+and context string in `m`.
+
+Returns 0 when the signature is valid. Returns -1 ("not verified") when the
+signature is invalid or malformed, when `sig.len` is not
+FIO_MLDSA44_SIGBYTES, when `sig.buf` or `pk` is NULL, when a view holds a
+NULL buffer with a non-zero length, or when the context exceeds
+FIO_MLDSA_CONTEXT_MAX bytes.
+-1 is therefore not proof that a signature is invalid.
+
+Inputs are only read and may overlap. `pk` must point to a complete public
+key; its importer checks the wire length.
 
 _Symbol type:_ `function`
 
@@ -29468,7 +29987,7 @@ _Symbol type:_ `function`
 
 ## <a id="fio-stl-156-x509-h"></a> `./fio-stl/156 x509.h`
 
-71 public symbols.
+72 public symbols.
 
 ### Macros
 
@@ -29625,6 +30144,17 @@ _Symbol type:_ `macro`
 ```c
 #define FIO_X509_OID_ED448   \
   ((fio_u128){.u8 = {0x2B, 0x65, 0x71, [15] = 3}}) /* 1.3.101.113 */
+```
+
+
+
+_Symbol type:_ `macro`
+
+#### `FIO_X509_OID_ML_DSA_44`
+
+```c
+#define FIO_X509_OID_ML_DSA_44   \
+  ((fio_u128){.u8 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11, [15] = 9}}) /* 2.16.840.1.101.3.4.3.17 */
 ```
 
 
@@ -29981,6 +30511,7 @@ FIO_X509_KEY_RSA = 1, /**< RSA (any key size) */
 FIO_X509_KEY_ECDSA_P256 = 2, /**< ECDSA with P-256/secp256r1 */
 FIO_X509_KEY_ECDSA_P384 = 3, /**< ECDSA with P-384/secp384r1 */
 FIO_X509_KEY_ED25519 = 4, /**< Ed25519 (EdDSA) */
+FIO_X509_KEY_MLDSA44 = 5, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_x509_key_algo_e
 ```
 
@@ -30002,6 +30533,7 @@ FIO_X509_SIGNATURE_RSA_PSS_SHA512 = 6, /**< RSA-PSS with SHA-512 */
 FIO_X509_SIGNATURE_ECDSA_SHA256 = 7, /**< ecdsa-with-SHA256 */
 FIO_X509_SIGNATURE_ECDSA_SHA384 = 8, /**< ecdsa-with-SHA384 */
 FIO_X509_SIGNATURE_ED25519 = 9, /**< Ed25519 */
+FIO_X509_SIGNATURE_MLDSA44 = 10, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_x509_signature_algo_e
 ```
 
@@ -30130,6 +30662,9 @@ fio_ubuf_info_s point;
 struct {
 fio_ubuf_info_s key; /**< 32-byte Ed25519 public key */
 } ed25519;
+struct {
+fio_ubuf_info_s key; /**< 1312-byte ML-DSA-44 public key (pkEncode) */
+} mldsa44;
 } pubkey;
 /** Signature value (pointer into DER data) */
 fio_ubuf_info_s signature;
@@ -30559,6 +31094,7 @@ FIO_PEM_KEY_RSA = 1,
 FIO_PEM_KEY_ECDSA_P256 = 2,
 FIO_PEM_KEY_ED25519 = 3,
 FIO_PEM_KEY_ECDSA_P384 = 4,
+FIO_PEM_KEY_MLDSA44 = 5, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_pem_key_type_e
 ```
 
@@ -30626,6 +31162,15 @@ uint8_t private_key[32]; /**< Ed25519 seed (32 bytes) */
 uint8_t public_key[32]; /**< Ed25519 public key (optional) */
 int has_public_key; /**< 1 if public_key is populated */
 } ed25519;
+/** ML-DSA-44 (RFC 9881). Sizes are FIO_MLDSA44_SECRETKEYBYTES,
+* FIO_MLDSA44_PUBLICKEYBYTES and FIO_MLDSA44_SEEDBYTES; the member exists
+* in every build so the layout doesn't depend on FIO_MLDSA. */
+struct {
+uint8_t sk[2560]; /**< expanded secret key (FIPS 204 skEncode) */
+uint8_t pk[1312]; /**< public key, always derived and checked */
+uint8_t seed[32]; /**< seed (xi), valid when `has_seed` is set */
+uint8_t has_seed; /**< 1 for the seed and both formats */
+} mldsa44;
 };
 } fio_pem_private_key_s
 ```
@@ -30715,6 +31260,14 @@ Supports:
 EC keys may be P-256 (`FIO_PEM_KEY_ECDSA_P256`) or P-384
 (`FIO_PEM_KEY_ECDSA_P384`); the curve comes from the namedCurve OID or,
 when a legacy SEC1 key omits it, from the scalar length (32 / 48 bytes).
+
+With the FIO_MLDSA module, PKCS#8 ML-DSA-44 keys (`FIO_PEM_KEY_MLDSA44`,
+RFC 9881) load from the seed, expandedKey or both formats. The public key
+is always derived and checked (see the module documentation); without the
+module such keys are rejected as an unknown algorithm.
+
+A non-NULL `key` is zeroed first, so it holds no key material after any
+failure (and no stale fields from a previous key after success).
 
 **Parameters:**
 - `key` - Output private key structure
@@ -31682,6 +32235,8 @@ FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384 = 0x0503,
 FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 = 0x0804,
 FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA384 = 0x0805,
 FIO_TLS13_SIGNATURE_ED25519 = 0x0807,
+/** ML-DSA-44 (draft-ietf-tls-mldsa-06); used only with FIO_MLDSA. */
+FIO_TLS13_SIGNATURE_MLDSA44 = 0x0904,
 } fio_tls13_signature_algo_e
 ```
 
@@ -32245,6 +32800,9 @@ int fio_tls13_parse_certificate_verify( fio_tls13_certificate_verify_s *out, con
 ```
 
 Parse CertificateVerify message.
+
+The signature must end the message exactly (RFC 8446 4.4.3): missing or
+trailing bytes fail.
 
 Returns: 0 on success, -1 on error.
 
@@ -35688,7 +36246,7 @@ _Symbol type:_ `function`
 fio_socket_i fio_io_fd(fio_io_s *io)
 ```
 
-Returns the socket file descriptor (fd) associated with the IO.
+Returns the IO's socket fd, or FIO_SOCKET_INVALID if IO is NULL.
 
 _Symbol type:_ `function`
 

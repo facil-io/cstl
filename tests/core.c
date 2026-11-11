@@ -1551,46 +1551,34 @@ FIO_SFUNC void fio___test_core_atomics_and_locks(void) {
   FIO_ASSERT(!fio_is_locked(&lock), "lock should be released");
   fio_lock(&lock);
   FIO_ASSERT(fio_is_locked(&lock), "lock should be engaged (fio_lock)");
-  for (uint8_t i = 1; i < 8; ++i) {
-    FIO_ASSERT(!fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(i)),
-               "group lock flagged, but wasn't engaged (%u - %p)",
-               (unsigned int)i,
-               (void *)(uintptr_t)lock);
-  }
-  fio_unlock(&lock);
+  FIO_ASSERT(fio_trylock(&lock), "fio_trylock should fail (fio_lock)");
+  FIO_ASSERT(!fio_unlock(&lock), "fio_unlock should report a held lock");
   FIO_ASSERT(!fio_is_locked(&lock), "lock should be released");
+  FIO_ASSERT(fio_unlock(&lock), "fio_unlock should report an unlocked lock");
+  FIO_ASSERT(!fio_is_locked(&lock), "double unlock should leave it unlocked");
+  fio_lock(&lock);
   lock = FIO_LOCK_INIT;
-  for (size_t i = 0; i < 8; ++i) {
-    FIO_ASSERT(!fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(i)),
-               "group lock should be initialized in unlocked state");
-    FIO_ASSERT(!fio_trylock_group(&lock, FIO_LOCK_SUBLOCK(i)),
-               "fio_trylock_group should succeed");
-    FIO_ASSERT(fio_trylock_group(&lock, FIO_LOCK_SUBLOCK(i)),
-               "fio_trylock should fail");
-    FIO_ASSERT(fio_trylock_full(&lock), "fio_trylock_full should fail");
-    FIO_ASSERT(fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(i)),
-               "sub-lock %zu should be engaged",
-               i);
-    {
-      uint8_t g =
-          fio_trylock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(3));
-      FIO_ASSERT((i != 1 && i != 3 && !g) || ((i == 1 || i == 3) && g),
-                 "fio_trylock_group should succeed / fail");
-      if (!g)
-        fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(3));
+  FIO_ASSERT(!fio_is_locked(&lock), "FIO_LOCK_INIT assignment should reset");
+  /* a lock line owns a whole, aligned, cache line (no false sharing). */
+  FIO_ASSERT(sizeof(fio_lock_line_s) == FIO_CACHE_LINE_SIZE,
+             "fio_lock_line_s should fill one cache line (%zu != %zu)",
+             sizeof(fio_lock_line_s),
+             (size_t)FIO_CACHE_LINE_SIZE);
+  {
+    static fio_lock_line_s lines[3] = {{FIO_LOCK_INIT},
+                                       {FIO_LOCK_INIT},
+                                       {FIO_LOCK_INIT}};
+    for (size_t i = 0; i < 3; ++i) {
+      FIO_ASSERT(!((uintptr_t)&lines[i].lock & (FIO_CACHE_LINE_SIZE - 1)),
+                 "a fio_lock_line_s lock should start a cache line");
+      FIO_ASSERT(!fio_is_locked(&lines[i].lock),
+                 "fio_lock_line_s should be initialized in unlocked state");
     }
-    for (uint8_t j = 1; j < 8; ++j) {
-      FIO_ASSERT(i == j || !fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(j)),
-                 "another group lock was flagged, though it wasn't engaged");
-    }
-    FIO_ASSERT(fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(i)),
-               "lock should remain engaged");
-    fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(i));
-    FIO_ASSERT(!fio_is_group_locked(&lock, FIO_LOCK_SUBLOCK(i)),
-               "group lock should be released");
-    FIO_ASSERT(!fio_trylock_full(&lock), "fio_trylock_full should succeed");
-    fio_unlock_full(&lock);
-    FIO_ASSERT(!lock, "fio_unlock_full should unlock all");
+    FIO_ASSERT(!fio_trylock(&lines[1].lock), "fio_trylock should succeed");
+    FIO_ASSERT(!fio_is_locked(&lines[0].lock) &&
+                   !fio_is_locked(&lines[2].lock),
+               "neighbouring locks should be independent");
+    FIO_ASSERT(!fio_unlock(&lines[1].lock), "lock line should unlock");
   }
 }
 

@@ -19,7 +19,9 @@ The module is compiled only when `FIO_FAKE_X86` or `FIO_FAKE_X86_SHADOW` is defi
 
 Enables the namespaced fake-intrinsic API: `fio_fx86_*` and `fio_fx86_256_*`.
 
-On real x86 with `FIO___HAS_X86_INTRIN`, supported functions pass through to native intrinsics when the matching feature macro exists (`__SSE2__`, `__AES__`, `__AVX2__`, and friends). Otherwise the fallback code copies through `fio_u128` / `fio_u256` and performs lane-wise C operations.
+On real x86 when compiler intrinsics are available, supported functions pass through to native intrinsics when the matching feature macro exists (`__SSE2__`, `__AES__`, `__AVX2__`, and friends). Otherwise the fallback code copies through `fio_u128` / `fio_u256` and performs lane-wise C operations.
+
+Native intrinsics are not used when `DEBUG` or `NO_INTRIN` is defined.
 
 #### `FIO_FAKE_X86_SHADOW`
 
@@ -36,30 +38,9 @@ Enables the same API as `FIO_FAKE_X86`, then shadows real intrinsic names with m
 #define _mm256_xor_si256(a, b) fio_fx86_256_xor_si256((a), (b))
 ```
 
-Shadow mode is meant for compiling x86 code paths on non-x86 machines. It also undefines ARM intrinsic guard macros such as `FIO___HAS_ARM_INTRIN`, `FIO___HAS_ARM_SHA3_INTRIN`, `__ARM_NEON`, and `__ARM_FEATURE_CRYPTO`, then defines the x86 feature guards used by downstream code (`FIO___HAS_X86_INTRIN`, `__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__AES__`, `__PCLMUL__`, `__SHA__`, `__SHA512__`, `__AVX2__`, etc.).
+Shadow mode is meant for compiling x86 code paths on non-x86 machines. It also disables the library's ARM intrinsic code paths and undefines ARM guard macros such as `__ARM_NEON` and `__ARM_FEATURE_CRYPTO`, then defines the x86 feature guards used by downstream code (`__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__AES__`, `__PCLMUL__`, `__SHA__`, `__SHA512__`, `__AVX2__`, etc.).
 
 Shadowed names are macros. Keep arguments simple and avoid depending on compiler-specific intrinsic types outside the code path being shadowed.
-
-#### `FIO___HAS_X86_INTRIN`
-
-```c
-#define FIO___HAS_X86_INTRIN 1
-#include <immintrin.h>
-```
-
-Core detection flag from `000 core.h`. It is defined on x86_64 when intrinsics are allowed and `immintrin.h` is available.
-
-Intrinsic detection is disabled when `DEBUG` or `NO_INTRIN` is defined.
-
-#### `FIO___HAS_ARM_INTRIN`
-
-```c
-#define FIO___HAS_ARM_INTRIN 1
-#include <arm_acle.h>
-#include <arm_neon.h>
-```
-
-Core detection flag from `000 core.h`. It is defined when ARM crypto + NEON headers are available. `FIO_FAKE_X86_SHADOW` undefines it so fake x86 code paths can be selected instead of ARM paths.
 
 #### `FIO_FOR_UNROLL_GROUP_SIZE`
 
@@ -74,21 +55,7 @@ Most CPUs should be able to hold at least 512 bytes in their registers. The defa
 #### `FIO_FOR_UNROLL`
 
 ```c
-#define FIO_FOR_UNROLL(iterations, size_of_loop, i, action)                    \
-  do {                                                                         \
-    size_t i = 0;                                                              \
-    const size_t fio___unroll_remainder__ =                                    \
-        ((iterations) & ((FIO_FOR_UNROLL_GROUP_SIZE / (size_of_loop)) - 1));            \
-    if (fio___unroll_remainder__)                                              \
-      for (; i < fio___unroll_remainder__; ++i)                                \
-        action;                                                                \
-    if (iterations)                                                            \
-      for (; !((iterations) + 1) || (i < (iterations));)                       \
-        for (size_t j__loop__ = 0;                                             \
-             j__loop__ < (FIO_FOR_UNROLL_GROUP_SIZE / (size_of_loop));                  \
-             ++j__loop__, ++i)                                                 \
-          action;                                                              \
-  } while (0)
+#define FIO_FOR_UNROLL(iterations, size_of_loop, i, action) /* ... */
 ```
 
 Runs a remainder loop, then fixed 256-byte batches. The macro declares `size_t i` inside the expansion; `action` may use that name.
@@ -110,7 +77,7 @@ Defined in fake mode when native x86 types are not present, so `fio_fx86_prefetc
 
 ```c
 typedef union FIO_ALIGN(16) fio_u128 {
-  FIO___UXXX_UGRP_DEF(128);
+  /* uz, u64, u32, u16, u8, iz, i64, i32, i16, i8, f, d, ld, x64, x32, x16, x8 views */
 #if defined(__SIZEOF_INT128__)
   __uint128_t alignment_for_u128_[1];
 #endif
@@ -124,7 +91,7 @@ The 128-bit storage union used by the fallback implementation. It exposes unsign
 ```c
 typedef union FIO_ALIGN(32) fio_u256 {
   fio_u128 u128[2];
-  FIO___UXXX_UGRP_DEF(256);
+  /* uz, u64, u32, u16, u8, iz, i64, i32, i16, i8, f, d, ld, x64, x32, x16, x8 views */
 #if defined(__SIZEOF_INT256__)
   __uint256_t alignment_for_u256_[1];
 #endif
@@ -164,50 +131,7 @@ typedef fio_u256 fio_fx86_m256i;
 
 The canonical 256-bit integer SIMD type for this module. It is native `__m256i` when available, otherwise `fio_u256`.
 
-#### `FIO___FX86_HAS_NATIVE_M128I`, `FIO___FX86_HAS_NATIVE_M256I`, `FIO___FX86_HAS_NATIVE_TYPES`
-
-```c
-#define FIO___FX86_HAS_NATIVE_M128I 1 /* or 0 */
-#define FIO___FX86_HAS_NATIVE_M256I 1 /* or 0 */
-#define FIO___FX86_HAS_NATIVE_TYPES                                            \
-  (FIO___FX86_HAS_NATIVE_M128I && FIO___FX86_HAS_NATIVE_M256I)
-```
-
-Internal feature flags used to choose native x86 types vs. `fio_uXXX` unions.
-
 ### API Functions
-
-#### `fio___fx86_to_u128`
-
-```c
-FIO_IFUNC fio_u128 fio___fx86_to_u128(fio_fx86_m128i v);
-```
-
-Copies a `fio_fx86_m128i` into a `fio_u128` using `fio_memcpy16`. Use this when you need portable lane access and the type might be native `__m128i`.
-
-#### `fio___fx86_from_u128`
-
-```c
-FIO_IFUNC fio_fx86_m128i fio___fx86_from_u128(fio_u128 u);
-```
-
-Copies a `fio_u128` into the canonical 128-bit fake x86 type.
-
-#### `fio___fx86_to_u256`
-
-```c
-FIO_IFUNC fio_u256 fio___fx86_to_u256(fio_fx86_m256i v);
-```
-
-Copies a `fio_fx86_m256i` into a `fio_u256` using `fio_memcpy32`.
-
-#### `fio___fx86_from_u256`
-
-```c
-FIO_IFUNC fio_fx86_m256i fio___fx86_from_u256(fio_u256 u);
-```
-
-Copies a `fio_u256` into the canonical 256-bit fake x86 type.
 
 #### `fio_fx86_loadu_si128`, `fio_fx86_load_si128`, `fio_fx86_storeu_si128`
 

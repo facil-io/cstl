@@ -89,7 +89,7 @@ static void *test_realloc_aligned(void *old, size_t size, size_t cp, size_t a) {
 
 static void drain_io_queue(void) {
   for (int i = 0; i < 8; ++i)
-    fio_queue_perform_all(fio_io_queue());
+    fio___io_queue_perform_all();
 }
 
 static uint64_t ps_id;

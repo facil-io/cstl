@@ -166,9 +166,8 @@ recover the same parser instance.
 Once chunk parsing starts, `fio_http1_expected` may instead report the current
 chunk size or remaining chunk bytes.
 
-The header also defines `FIO___HTTP1_BODY_NOT_ALLOWED` as an internal sentinel
-for methods / states where a body should not be read. User code should rely on
-`fio_http1_expected(p) == 0` instead of using that internal macro.
+When a body should not be read for the current method / state, user code should
+rely on `fio_http1_expected(p) == 0`.
 
 ---
 

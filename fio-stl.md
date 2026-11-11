@@ -34,13 +34,14 @@ Concurrency primitives live in [`./000 core.h`](./000%20core.h). The lock select
 
 ## Atomic operations
 
-All atomic macros use sequentially consistent ordering. They work on a pointer to the object and return the **previous** value, unless the name ends in `_fetch`, in which case they return the **new** value.
+All atomic macros use sequentially consistent ordering, except `fio_atomic_load` (acquire) and `fio_atomic_store` (release). They work on a pointer to the object and return the **previous** value, unless the name ends in `_fetch`, in which case they return the **new** value.
 
 ### Load and exchange
 
 | Macro | Returns | Notes |
 |---|---|---|
-| `fio_atomic_load(dest, p_obj)` | assigns value to `dest` | Atomic read of `*p_obj`. |
+| `fio_atomic_load(dest, p_obj)` | assigns value to `dest` Acquire read of `*p_obj`; never writes memory (no CAS loop). |
+| `fio_atomic_store(p_obj, value)` | nothing | Release write of `*p_obj = value`; earlier reads / writes can't move after it. Never reads memory (no CAS loop). |
 | `fio_atomic_exchange(p_obj, value)` | previous value | Atomically sets `*p_obj = value`. |
 | `fio_atomic_compare_exchange_p(p_obj, p_expected, p_desired)` | `1` on success, `0` on failure | System-specific compare-and-swap. `p_expected` may be overwritten with the current value. |
 
@@ -63,45 +64,31 @@ The implementation prefers GCC/Clang `__atomic` builtins, falls back to legacy `
 
 ## Spinlocks
 
-The default lock is an 8-bit spinlock with one main lock and seven sub-locks packed into the same byte.
+The spinlock is a single word, `fio_lock_i`. Embed it wherever it's needed: inside a struct, a lock usually shares a cache line with the data it protects, which is what the lock holder wants.
+
+For global or static locks, use `fio_lock_line_s`. It wraps a `fio_lock_i` in a whole cache line (`FIO_CACHE_LINE_SIZE` bytes, aligned to that size), so threads spinning on the lock never contend for the cache line of nearby data or of a neighbouring lock.
 
 | Type / macro | Meaning |
 |---|---|
-| `fio_lock_i` | `volatile unsigned char` spinlock type. |
-| `FIO_LOCK_INIT` | Initializer (`0`). |
-| `FIO_LOCK_SUBLOCK(i)` | Bit mask for sub-lock `i` (`0` to `7`). Combine with `\|`. |
+| `fio_lock_i` | Spinlock type (`volatile size_t`). |
+| `fio_lock_line_s` | Cache-line spinlock: `{ fio_lock_i lock; padding }`, aligned to `FIO_CACHE_LINE_SIZE`. Pass `&x.lock` to the lock functions. |
+| `FIO_LOCK_INIT` | Initializer and reset value: `0`. Use `fio_lock_i l = FIO_LOCK_INIT;` or `fio_lock_line_s g = {FIO_LOCK_INIT};`. To reset a lock, assign it: `l = FIO_LOCK_INIT;` or `g.lock = FIO_LOCK_INIT;`. |
+| `FIO_CACHE_LINE_SIZE` | Size and alignment of `fio_lock_line_s`. See [version and settings](./001%20version%20and%20settings.md). |
 
-### Single lock API
+Use `fio_lock_line_s` only where its alignment is honoured, which is static storage: globals, `static` variables and static arrays. Heap memory from `malloc` (or the facil.io allocator) is usually less aligned than a cache line, and a struct embedding `fio_lock_line_s` inherits the cache-line alignment and grows to whole cache lines. Embed a plain `fio_lock_i` in heap-allocated structs.
 
-| Function | Behavior |
-|---|---|
-| `uint8_t fio_trylock(fio_lock_i *lock)` | Try to acquire the main lock. Returns `0` on success, `1` on failure. |
-| `void fio_lock(fio_lock_i *lock)` | Busy-wait until the main lock is acquired. Avoid long waits. |
-| `void fio_unlock(fio_lock_i *lock)` | Release the main lock. |
-| `uint8_t fio_is_locked(fio_lock_i *lock)` | Returns non-zero if the main lock is held. |
-
-### Group lock API
+### Lock API
 
 | Function | Behavior |
 |---|---|
-| `uint8_t fio_trylock_group(fio_lock_i *lock, uint8_t group)` | Try to acquire a group of sub-locks. Returns `0` on success, `1` on failure. |
-| `void fio_lock_group(fio_lock_i *lock, uint8_t group)` | Busy-wait until the whole group is acquired. |
-| `void fio_unlock_group(fio_lock_i *lock, uint8_t group)` | Release a group of sub-locks. |
-| `uint8_t fio_is_group_locked(fio_lock_i *lock, uint8_t group)` | Returns non-zero if any sub-lock in `group` is held. |
-| `uint8_t fio_trylock_full(fio_lock_i *lock)` | Try to lock all sub-locks at once. |
-| `void fio_lock_full(fio_lock_i *lock)` | Busy-wait until every sub-lock is acquired. |
-| `void fio_unlock_full(fio_lock_i *lock)` | Release every sub-lock. |
+| `bool fio_trylock(fio_lock_i *lock)` | Try to acquire the lock. Returns `0` on success, `1` if it is already held. Reads the lock before writing to it, so a failed attempt doesn't take the cache line in exclusive mode. |
+| `void fio_lock(fio_lock_i *lock)` | Busy-wait until the lock is acquired. Calls `FIO_THREAD_YIELD()` between attempts and, periodically, `FIO_THREAD_RESCHEDULE()`. Avoid long waits. |
+| `bool fio_unlock(fio_lock_i *lock)` | Release the lock. Returns non-zero if the lock wasn't held (an unbalanced unlock), otherwise `0`. |
+| `bool fio_is_locked(fio_lock_i *lock)` | Returns non-zero if the lock is held. |
 
-Example:
+`lock` must point to a valid lock. Passing `NULL` is undefined.
 
-```c
-fio_lock_i lock = FIO_LOCK_INIT;
-if (!fio_trylock_group(&lock,
-                       FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2))) {
-  /* critical section */
-  fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2));
-}
-```
+The lock is not recursive. It is not fair: waiters are not served in arrival order.
 
 ## Atomic bitmap access
 
@@ -122,15 +109,8 @@ Operate on a single bit inside a byte array. All four helpers are atomic at the 
 |---|---|
 | `FIO_USE_THREAD_MUTEX_TMP` | Per-include override. Defaults to `FIO_USE_THREAD_MUTEX`. |
 | `FIO_THREADS` | Defined when OS mutexes are selected. |
-| `FIO___LOCK_NAME` | Human-readable name of the selected lock type. |
-| `FIO___LOCK_TYPE` | The selected lock type (`fio_thread_mutex_t` or `fio_lock_i`). |
-| `FIO___LOCK_INIT` | Initializer for the selected lock type. |
-| `FIO___LOCK_DESTROY(lock)` | Destroy a lock instance. |
-| `FIO___LOCK_LOCK(lock)` | Acquire the lock. |
-| `FIO___LOCK_TRYLOCK(lock)` | Try to acquire the lock. |
-| `FIO___LOCK_UNLOCK(lock)` | Release the lock. |
 
-These macros are used by modules that need thread safety but do not care which lock type is active.
+Modules that need thread safety use the selected lock type internally.
 
 ## Thread scheduling hints
 
@@ -140,7 +120,7 @@ Defined in [`./000 core.h`](./000%20core.h) and used by the spinlock back-off lo
 |---|---|
 | `FIO_THREAD_WAIT(nano_sec)` | Sleep the current thread for about `nano_sec` nanoseconds. POSIX uses `nanosleep`; Windows uses `Sleep` (rounded up to at least 1 ms). |
 | `FIO_THREAD_YIELD()` | Hint to the CPU that the thread is spinning. Emits `pause` on x86, `yield` on ARM, calls `YieldProcessor()` on MSVC, or falls back to `sched_yield()` on POSIX. |
-| `FIO_THREAD_RESCHEDULE()` | Short sleep via `FIO_THREAD_WAIT(4)`. Used by `fio_lock_group` to back off without fully suspending the thread. |
+| `FIO_THREAD_RESCHEDULE()` | Short sleep via `FIO_THREAD_WAIT(4)`. Used periodically by `fio_lock` to back off without fully suspending the thread. |
 # Bit Operations
 
 Bit-twiddling helpers defined in [`./000 core.h`](./000%20core.h).
@@ -251,7 +231,7 @@ size_t fio_lsb_index_unsafe(uint64_t i);
 size_t fio_msb_index_unsafe(uint64_t i);
 ```
 
-Same as above but assume `i != 0`; calling them with `0` is undefined behavior. They use `__builtin_ctzll`/`__builtin_clzll` when available and fall back to `fio___single_bit_index_unsafe` — a `switch` over 64 power-of-two constants — otherwise.
+Same as above but assume `i != 0`; calling them with `0` is undefined behavior. They use `__builtin_ctzll`/`__builtin_clzll` when available and fall back to a portable implementation otherwise.
 
 ## Byte detection in vectors
 
@@ -361,7 +341,6 @@ Defined in [`./000 core.h`](./000%20core.h) and used throughout the library.
 - **`FIO_DESTRUCTOR(fname)`** — runs after `main` on GCC/Clang; on MSVC it is implemented as a constructor that registers `atexit(fname)`.
 - **`FIO_LIKELY(cond)`** / **`FIO_UNLIKELY(cond)`** — branch-prediction hints. No-op on unknown compilers.
 - **`FIO_PREFETCH(ptr)`** / **`FIO_PREFETCH_W(ptr)`** / **`FIO_PREFETCH_NT(ptr)`** — cache prefetch hints for read, write-exclusive, and non-temporal streaming access.
-- **`FIO___PRINTF_STYLE(string_index, check_index)`** — tells the compiler to check `printf`-style format arguments. Empty on pure MSVC; uses the MinGW/Cygwin format attribute on those compilers; otherwise uses the GCC/Clang `printf` format attribute.
 
 ## Variable and type attributes
 
@@ -389,7 +368,7 @@ Defined in [`./000 core.h`](./000%20core.h).
 - **`FIO_NAME(prefix, postfix)`** → `prefix_postfix`.
 - **`FIO_NAME2(prefix, postfix)`** → `prefix2postfix` (for conversion functions).
 - **`FIO_NAME_BL(prefix, postfix)`** → `prefix_is_postfix` (for boolean tests).
-- **`FIO_NAME_TEST(prefix, postfix)`** → internal test-function name (`fio___test_prefix_postfix`).
+- **`FIO_NAME_TEST(prefix, postfix)`** → test-function name for `prefix_postfix` (used by the library's test suite).
 
 ## Pointer math
 
@@ -431,7 +410,6 @@ facil.io headers are designed to be included more than once to generate code. [`
 - **`SFUNC_`** / **`IFUNC_`** — internal linkage selectors. On the first include they become `FIO_SFUNC`/`FIO_IFUNC` unless `FIO_EXTERN` is defined, in which case they are empty.
 - **`SFUNC`** / **`IFUNC`** — public aliases for the current linkage selectors.
 - **`FIO_EXTERN`** — define before including a module to emit non-static declarations and inline functions.
-- **`FIO___RECURSIVE_INCLUDE`** — internal flag. Setting it to `99` before a recursive `#include` preserves the original `SFUNC`/`IFUNC` linkage instead of forcing it back to `static`.
 
 ## Compiler memory barriers
 
@@ -448,11 +426,6 @@ Defined in [`./000 core.h`](./000%20core.h); see [`./001 atomics and locks.md`](
 - **`FIO_THREAD_WAIT(nano_sec)`** — sleep for about `nano_sec` nanoseconds (`Sleep` on Windows, `nanosleep` on POSIX).
 - **`FIO_THREAD_YIELD()`** — yield the CPU (`pause`/`yield` instruction or `sched_yield`).
 - **`FIO_THREAD_RESCHEDULE()`** — short sleep via `FIO_THREAD_WAIT(4)`.
-
-## Address-sanitizer scaffolding
-
-- **`FIO___ASAN_DETECTED`** — set when AddressSanitizer is active.
-- **`FIO___ASAN_AVOID`** — expands to `no_sanitize_address` when ASan is detected; otherwise empty.
 
 ## Loop helpers
 
@@ -1116,7 +1089,7 @@ Heap-allocation-free logging macros and assertion utilities. `FIO_LOG2STDERR` an
 ### `FIO_LOG_LEVEL_SET`
 
 ```c
-#define FIO_LOG_LEVEL_SET(new_level) fio___log_level_set(new_level)
+int FIO_LOG_LEVEL_SET(int new_level); /* macro */
 ```
 
 Sets the application-wide logging level. Returns the new level.
@@ -1126,7 +1099,7 @@ Sets the application-wide logging level. Returns the new level.
 ### `FIO_LOG_LEVEL_GET`
 
 ```c
-#define FIO_LOG_LEVEL_GET() ((fio___log_level()))
+int FIO_LOG_LEVEL_GET(void); /* macro */
 ```
 
 Returns the current logging level as an integer.
@@ -1361,7 +1334,7 @@ bool fio_math_is_iprime(int64_t n);
 
 `fio_math_is_uprime` tests whether `n` is probably prime. `fio_math_is_iprime` tests the absolute value of `n` (`INT64_MIN` is handled as `2^63`).
 
-For `n < FIO_PRIME_TABLE_LIMIT` (default `1024`) the test is deterministic using a small sieve. Larger values use Miller–Rabin with `10` rounds. Internal helpers `fio___is_prime_table` and `fio___is_prime_maybe` implement the two paths.
+For `n < FIO_PRIME_TABLE_LIMIT` (default `1024`) the test is deterministic using a small sieve. Larger values use Miller–Rabin with `10` rounds.
 
 ## 64-bit add / sub / mul with carry
 
@@ -1405,32 +1378,9 @@ void     fio_math_mul(uint64_t *restrict dest,
 
 When `__uint128_t` is available, `fio_math_addc128` and `fio_math_add2` provide the same carry-style addition for 128-bit words.
 
-## Internal multiplication helpers
+A zero `len` passed to `fio_math_mul` writes nothing.
 
-`fio_math_mul` dispatches to specialized helpers depending on `len`:
-
-* `fio___math_mul_long` — optimized schoolbook multiplication, loop-unrolled, with a `__uint128_t` fast path.
-* `fio___math_mul_256` — fully unrolled 4-word (256-bit) multiply.
-* `fio___math_mul_512` — semi-unrolled 8-word (512-bit) multiply.
-* `fio___math_mul_1024` — semi-unrolled 16-word (1024-bit) multiply, mostly used as a fallback.
-
-For large numbers:
-
-```c
-#define FIO___MATH_KARATSUBA_THRESHOLD 32
-#define FIO___MATH_KARATSUBA_LIMIT     256
-```
-
-When `len` is even and between these bounds (inclusive), `fio_math_mul` calls `fio___math_mul_karatsuba`. Longer inputs use schoolbook multiplication, keeping stack use bounded. A zero `len` writes nothing.
-
-```c
-void fio___math_mul_karatsuba(uint64_t *restrict dest,
-                              const uint64_t *a,
-                              const uint64_t *b,
-                              size_t len);
-```
-
-`fio___math_mul_karatsuba` splits `a` and `b` into low/high halves, computes `z0`, `z1`, and `z2`, then combines them as `z2*B^2 + z1*B + z0`. It uses `fio___math_mul_norecurse` for the three half-sized sub-products and allocates scratch buffers on the stack. `len` must be even and no larger than `FIO___MATH_KARATSUBA_LIMIT`; on MSVC or pre-C++14 the stack buffers are fixed at that limit.
+**Limits:** `fio_math_mul` uses Karatsuba multiplication when `len` is even and between 32 and 256 words (2,048 to 16,384 bits, inclusive). Karatsuba needs stack scratch memory of about `(4 * len + 4) * 8` bytes (up to ~8 KiB). Shorter inputs, odd lengths and longer inputs use schoolbook multiplication, which needs no scratch memory, so stack use stays bounded for any `len`.
 
 ## See also
 
@@ -1624,20 +1574,6 @@ void *fio_memcpy2047x(void *restrict dest, const void *restrict src, size_t len)
 void *fio_memcpy4095x(void *restrict dest, const void *restrict src, size_t len);
 ```
 
-### Internal unsafe helpers
-
-Two internal helpers back the tail functions. They assume the regions do not overlap and perform no validation.
-
-```c
-void *fio___memcpy_unsafe_63x(void *restrict dest, const void *restrict src, size_t len);
-void *fio___memcpy_unsafe_x (void *restrict dest, const void *restrict src, size_t len);
-```
-
-- `fio___memcpy_unsafe_63x` is optimized for lengths up to 63 bytes.
-- `fio___memcpy_unsafe_x` handles arbitrary lengths, copying 128-byte blocks (or 256-byte blocks when `FIO_LIMIT_INTRINSIC_BUFFER` is `0`) and finishing with a 64-byte tail.
-
-These are `static`/`static inline` helpers; do not use them directly unless you are implementing a higher-level routine and have already checked the inputs.
-
 ## Unaligned Buffer Accessors
 
 Read and write integers from byte buffers that may not be naturally aligned. The suffix controls byte order:
@@ -1736,6 +1672,94 @@ FIO_MEM_REALLOC_IS_SAFE_
 
 They normally mirror the non-underscore versions. When `FIO_MALLOC_TMP_USE_SYSTEM` is set they are forced to the system `realloc`/`free` for that cycle only, while the non-underscore macros keep their outer meaning.
 
+## System Page Allocation (Draft)
+
+Allocates whole memory pages directly from the system. Use it for large, long-lived buffers or to back a custom allocator. For small objects, use the memory allocator instead.
+
+Available with `#include "fio-stl/include.h"`; no module selector is required.
+
+### Configuration
+
+```c
+#define FIO_MEM_SYS_FORCE_STATIC     /* use a fixed, preallocated pool */
+#define FIO_MEM_SYS_STATIC_SIZE_LOG 28 /* pool size: 2^28 bytes (256 MiB) */
+```
+
+Define these before the first include. By default, memory comes from the operating system (`mmap` or `VirtualAlloc`). Define `FIO_MEM_SYS_FORCE_STATIC` to use a fixed pool instead; the pool is also used on systems without a supported allocator.
+
+`FIO_MEM_SYS_STATIC_SIZE_LOG` must be at least `FIO_MEM_PAGE_SIZE_LOG + 2` (four pages). A single allocation may use at most half the pool.
+
+### Multiple Translation Units
+
+These functions have external linkage. Define `FIO_EXTERN` before the first include in every translation unit, and also define `FIO_EXTERN_COMPLETE` in exactly one of them. All units must use the same configuration.
+
+### `fio_mem_sys_alloc`
+
+```c
+void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log);
+```
+
+Allocates zeroed, page-aligned memory. Free it with `fio_mem_sys_free`.
+
+- `bytes`: size in bytes, rounded up to whole pages.
+- `alignment_log`: requests `2^alignment_log` byte alignment, from 0 to 24. Use 0 for page alignment.
+
+Returns NULL if `bytes` is 0 or on failure. On failure, `errno` is `ENOMEM` (out of memory) or `EINVAL` (alignment too large).
+
+### `fio_mem_sys_realloc`
+
+```c
+void *fio_mem_sys_realloc(void *mem,
+                          size_t old_len,
+                          size_t new_len,
+                          uint8_t alignment_log);
+```
+
+Resizes memory from `fio_mem_sys_alloc`, keeping existing data up to the smaller length. New pages are zeroed.
+
+- `mem`: the memory to resize. NULL allocates new memory.
+- `old_len`: the length used when `mem` was allocated (or last resized).
+- `new_len`: the new length. Zero frees `mem` and returns NULL.
+- `alignment_log`: as in `fio_mem_sys_alloc`. Don't request more alignment than `mem` already has.
+
+Returns the resized memory, which may have moved. On failure, returns NULL and `mem` remains valid and unchanged.
+
+### `fio_mem_sys_free`
+
+```c
+void fio_mem_sys_free(void *mem, size_t bytes);
+```
+
+Frees memory from `fio_mem_sys_alloc` or `fio_mem_sys_realloc`. `bytes` must be the length used when allocating (or last resizing) `mem`. NULL is ignored.
+
+A wrong length, a foreign pointer, or a double free may corrupt other allocations.
+
+### Thread Safety
+
+Different allocations can be used from different threads. Calls that use the same allocation must be synchronized by the caller.
+
+### Example
+
+```c
+#include "fio-stl/include.h"
+
+int main(void) {
+  size_t bytes = 8192;
+  void *p = fio_mem_sys_alloc(bytes, 0);
+  if (!p)
+    return 1;
+  void *grown = fio_mem_sys_realloc(p, bytes, 16384, 0);
+  if (!grown) {
+    fio_mem_sys_free(p, bytes); /* on failure, p is still valid */
+    return 1;
+  }
+  fio_mem_sys_free(grown, 16384);
+  return 0;
+}
+```
+
+---
+
 ## Unaligned Memory Access Knob
 
 ```c
@@ -1826,10 +1850,6 @@ typedef SSIZE_T ssize_t;
 #define SSIZE_MIN ((ssize_t)(~((~(size_t)0) >> 1)))
 #endif
 ```
-
-## `printf`-style format checking
-
-The `FIO___PRINTF_STYLE(string_index, check_index)` macro is defined differently on each toolchain so the compiler can check `printf`-style arguments. MinGW/Cygwin use the MinGW format attribute, pure MSVC leaves it empty, and POSIX/GCC/Clang use the standard `printf` format attribute. It is documented in [`./001 compiler attributes.md`](./001%20compiler%20attributes.md).
 # Core Random PRNG
 
 An optionally-deterministic 128-bit pseudo-random number generator defined by a macro. It is a low-level building block for hash functions, test harnesses, and other internals that need an optionally repeatable, fast stream of bits.
@@ -1983,7 +2003,9 @@ The module is compiled only when `FIO_FAKE_X86` or `FIO_FAKE_X86_SHADOW` is defi
 
 Enables the namespaced fake-intrinsic API: `fio_fx86_*` and `fio_fx86_256_*`.
 
-On real x86 with `FIO___HAS_X86_INTRIN`, supported functions pass through to native intrinsics when the matching feature macro exists (`__SSE2__`, `__AES__`, `__AVX2__`, and friends). Otherwise the fallback code copies through `fio_u128` / `fio_u256` and performs lane-wise C operations.
+On real x86 when compiler intrinsics are available, supported functions pass through to native intrinsics when the matching feature macro exists (`__SSE2__`, `__AES__`, `__AVX2__`, and friends). Otherwise the fallback code copies through `fio_u128` / `fio_u256` and performs lane-wise C operations.
+
+Native intrinsics are not used when `DEBUG` or `NO_INTRIN` is defined.
 
 #### `FIO_FAKE_X86_SHADOW`
 
@@ -2000,30 +2022,9 @@ Enables the same API as `FIO_FAKE_X86`, then shadows real intrinsic names with m
 #define _mm256_xor_si256(a, b) fio_fx86_256_xor_si256((a), (b))
 ```
 
-Shadow mode is meant for compiling x86 code paths on non-x86 machines. It also undefines ARM intrinsic guard macros such as `FIO___HAS_ARM_INTRIN`, `FIO___HAS_ARM_SHA3_INTRIN`, `__ARM_NEON`, and `__ARM_FEATURE_CRYPTO`, then defines the x86 feature guards used by downstream code (`FIO___HAS_X86_INTRIN`, `__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__AES__`, `__PCLMUL__`, `__SHA__`, `__SHA512__`, `__AVX2__`, etc.).
+Shadow mode is meant for compiling x86 code paths on non-x86 machines. It also disables the library's ARM intrinsic code paths and undefines ARM guard macros such as `__ARM_NEON` and `__ARM_FEATURE_CRYPTO`, then defines the x86 feature guards used by downstream code (`__SSE2__`, `__SSSE3__`, `__SSE4_1__`, `__AES__`, `__PCLMUL__`, `__SHA__`, `__SHA512__`, `__AVX2__`, etc.).
 
 Shadowed names are macros. Keep arguments simple and avoid depending on compiler-specific intrinsic types outside the code path being shadowed.
-
-#### `FIO___HAS_X86_INTRIN`
-
-```c
-#define FIO___HAS_X86_INTRIN 1
-#include <immintrin.h>
-```
-
-Core detection flag from `000 core.h`. It is defined on x86_64 when intrinsics are allowed and `immintrin.h` is available.
-
-Intrinsic detection is disabled when `DEBUG` or `NO_INTRIN` is defined.
-
-#### `FIO___HAS_ARM_INTRIN`
-
-```c
-#define FIO___HAS_ARM_INTRIN 1
-#include <arm_acle.h>
-#include <arm_neon.h>
-```
-
-Core detection flag from `000 core.h`. It is defined when ARM crypto + NEON headers are available. `FIO_FAKE_X86_SHADOW` undefines it so fake x86 code paths can be selected instead of ARM paths.
 
 #### `FIO_FOR_UNROLL_GROUP_SIZE`
 
@@ -2038,21 +2039,7 @@ Most CPUs should be able to hold at least 512 bytes in their registers. The defa
 #### `FIO_FOR_UNROLL`
 
 ```c
-#define FIO_FOR_UNROLL(iterations, size_of_loop, i, action)                    \
-  do {                                                                         \
-    size_t i = 0;                                                              \
-    const size_t fio___unroll_remainder__ =                                    \
-        ((iterations) & ((FIO_FOR_UNROLL_GROUP_SIZE / (size_of_loop)) - 1));            \
-    if (fio___unroll_remainder__)                                              \
-      for (; i < fio___unroll_remainder__; ++i)                                \
-        action;                                                                \
-    if (iterations)                                                            \
-      for (; !((iterations) + 1) || (i < (iterations));)                       \
-        for (size_t j__loop__ = 0;                                             \
-             j__loop__ < (FIO_FOR_UNROLL_GROUP_SIZE / (size_of_loop));                  \
-             ++j__loop__, ++i)                                                 \
-          action;                                                              \
-  } while (0)
+#define FIO_FOR_UNROLL(iterations, size_of_loop, i, action) /* ... */
 ```
 
 Runs a remainder loop, then fixed 256-byte batches. The macro declares `size_t i` inside the expansion; `action` may use that name.
@@ -2074,7 +2061,7 @@ Defined in fake mode when native x86 types are not present, so `fio_fx86_prefetc
 
 ```c
 typedef union FIO_ALIGN(16) fio_u128 {
-  FIO___UXXX_UGRP_DEF(128);
+  /* uz, u64, u32, u16, u8, iz, i64, i32, i16, i8, f, d, ld, x64, x32, x16, x8 views */
 #if defined(__SIZEOF_INT128__)
   __uint128_t alignment_for_u128_[1];
 #endif
@@ -2088,7 +2075,7 @@ The 128-bit storage union used by the fallback implementation. It exposes unsign
 ```c
 typedef union FIO_ALIGN(32) fio_u256 {
   fio_u128 u128[2];
-  FIO___UXXX_UGRP_DEF(256);
+  /* uz, u64, u32, u16, u8, iz, i64, i32, i16, i8, f, d, ld, x64, x32, x16, x8 views */
 #if defined(__SIZEOF_INT256__)
   __uint256_t alignment_for_u256_[1];
 #endif
@@ -2128,50 +2115,7 @@ typedef fio_u256 fio_fx86_m256i;
 
 The canonical 256-bit integer SIMD type for this module. It is native `__m256i` when available, otherwise `fio_u256`.
 
-#### `FIO___FX86_HAS_NATIVE_M128I`, `FIO___FX86_HAS_NATIVE_M256I`, `FIO___FX86_HAS_NATIVE_TYPES`
-
-```c
-#define FIO___FX86_HAS_NATIVE_M128I 1 /* or 0 */
-#define FIO___FX86_HAS_NATIVE_M256I 1 /* or 0 */
-#define FIO___FX86_HAS_NATIVE_TYPES                                            \
-  (FIO___FX86_HAS_NATIVE_M128I && FIO___FX86_HAS_NATIVE_M256I)
-```
-
-Internal feature flags used to choose native x86 types vs. `fio_uXXX` unions.
-
 ### API Functions
-
-#### `fio___fx86_to_u128`
-
-```c
-FIO_IFUNC fio_u128 fio___fx86_to_u128(fio_fx86_m128i v);
-```
-
-Copies a `fio_fx86_m128i` into a `fio_u128` using `fio_memcpy16`. Use this when you need portable lane access and the type might be native `__m128i`.
-
-#### `fio___fx86_from_u128`
-
-```c
-FIO_IFUNC fio_fx86_m128i fio___fx86_from_u128(fio_u128 u);
-```
-
-Copies a `fio_u128` into the canonical 128-bit fake x86 type.
-
-#### `fio___fx86_to_u256`
-
-```c
-FIO_IFUNC fio_u256 fio___fx86_to_u256(fio_fx86_m256i v);
-```
-
-Copies a `fio_fx86_m256i` into a `fio_u256` using `fio_memcpy32`.
-
-#### `fio___fx86_from_u256`
-
-```c
-FIO_IFUNC fio_fx86_m256i fio___fx86_from_u256(fio_u256 u);
-```
-
-Copies a `fio_u256` into the canonical 256-bit fake x86 type.
 
 #### `fio_fx86_loadu_si128`, `fio_fx86_load_si128`, `fio_fx86_storeu_si128`
 
@@ -2695,15 +2639,24 @@ The allocator is only "good enough" thread-safe. The atomic position counter pro
 #define FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation, max_concurrent_allocations)
 ```
 
-A contention-safe variant of `FIO_STATIC_ALLOC_DEF` for short-lived scratch slots with an explicit checkout lifecycle. Where the round-robin variant silently reuses a slot once more than `max_concurrent_allocations` are outstanding (corrupting the in-flight user), this allocator returns `NULL` when every slot is busy, letting callers fall back gracefully.
+Defines a static pool of reusable scratch slots with explicit checkout and release.
 
-The busy map is kept apart from the slot buffer. The map is a bitmap (one bit per slot). Slots hold only `type_T` data (naturally aligned for `type_T`; cache-line aligned where `FIO_ALIGN` is supported). Checkout scans the bitmap a word at a time from the first slot (one read per `sizeof(size_t) * 8` slots), so heavily occupied pools scan cheaply and lightly loaded pools keep reusing the same cache-warm slots. `units_per_allocation` and `max_concurrent_allocations` must be > 0 (enforced at compile time).
+Unlike `FIO_STATIC_ALLOC_DEF`, a slot stays yours until you release it. When every slot is in use, checkout returns `NULL` instead of handing out a slot that is still in use.
+
+- `name` — prefix for the generated function names.
+- `type_T` — the element type of each slot.
+- `units_per_allocation` — number of `type_T` elements in each slot.
+- `max_concurrent_allocations` — number of slots in the pool.
+
+Both counts must be greater than 0 (checked at compile time).
 
 ### Generated API
 
-- **`type_T *name##_try(void)`** — checks out a slot and returns a pointer to its data block, or `NULL` when all slots are busy.
-- **`void name##_free(type_T *ptr)`** — releases a slot returned by `name##_try` (clears its busy flag). `NULL` and pointers not returned by `name##_try` are ignored.
-- **`size_t name##_size(void)`** — logical arena capacity in `type_T` units.
+The macro produces three `static` functions:
+
+- **`type_T *name##_try(void)`** — checks out a slot and returns it, or `NULL` if all slots are in use. The slot is not cleared and may hold data from an earlier use.
+- **`void name##_free(type_T *ptr)`** — returns a slot from `name##_try` to the pool. `NULL` and other pointers are ignored.
+- **`size_t name##_size(void)`** — returns the pool's capacity in `type_T` units (`max_concurrent_allocations * units_per_allocation`).
 
 ### Example
 
@@ -2713,7 +2666,7 @@ FIO_STATIC_SAFE_ALLOC_DEF(my_scratch, uint8_t, 4096, 16);
 size_t work(const void *in, size_t len) {
   uint8_t *slot = my_scratch_try();
   if (!slot)
-    return 0; /* contention: caller falls back (e.g. uncompressed) */
+    return 0; /* all slots in use: fall back (e.g. skip compression) */
   size_t r = do_work(slot, in, len);
   my_scratch_free(slot);
   return r;
@@ -2722,7 +2675,54 @@ size_t work(const void *in, size_t len) {
 
 ### Thread Safety
 
-Slot checkout uses an atomic busy byte per slot with an atomic round-robin start hint; a checked-out slot is exclusively owned until `name##_free`. The busy-byte protocol is exact (no safety window) — the only failure mode is `NULL` under contention, which callers must handle.
+All functions can be called from any thread. Each checked-out slot belongs to one caller until `name##_free`. Callers must handle `NULL` when many threads use the pool at once.
+
+## `FIO_STATIC_PAGE_ALLOC_DEF`
+
+```c
+#define FIO_STATIC_PAGE_ALLOC_DEF(extern, name, page_log, total_bytes)
+#define FIO_STATIC_PAGE_ALLOC_DEC(extern, name, page_log, total_bytes)
+```
+
+Defines a page allocator backed by a fixed, static memory arena. Use it when memory must come from a preallocated pool instead of the system.
+
+`FIO_STATIC_PAGE_ALLOC_DEF` defines the functions. Use it once per arena. `FIO_STATIC_PAGE_ALLOC_DEC` only declares them, for use in other translation units.
+
+- `extern` — linkage prefix for the generated functions, e.g. `FIO_SFUNC` or `static`. Leave it empty for external linkage.
+- `name` — prefix for the generated function names.
+- `page_log` — page size as a power of two (`12` means 4 KiB pages).
+- `total_bytes` — arena size, a compile-time constant. Must be at least four pages: allocations need at least page alignment, and fail when their alignment exceeds a quarter of the arena.
+
+Every allocation is rounded up to whole pages and is at least page-aligned. A single allocation may use at most half the arena.
+
+### Generated API
+
+The macro produces four functions, each prefixed with `extern`:
+
+- **`void *name##_alloc(size_t bytes, size_t aligned)`** — allocates zeroed memory. `aligned` is a power-of-two byte alignment, up to a quarter of the arena; 0 means page alignment. Returns `NULL` if `bytes` is 0 or on failure. On failure, `errno` is `ENOMEM` (no room) or `EINVAL` (alignment too large).
+- **`void *name##_realloc(void *old, size_t old_bytes, size_t new_bytes, size_t aligned_hint)`** — resizes memory from `name##_alloc`, keeping existing data up to the smaller length. New pages are zeroed. `NULL` `old` allocates; zero `new_bytes` frees `old` and returns `NULL`. `aligned_hint` applies only if the memory has to move. Returns the resized memory, which may have moved. On failure, returns `NULL` and `old` remains valid and unchanged.
+- **`int name##_free(void *mem, size_t bytes)`** — frees memory from `name##_alloc` or `name##_realloc`. `NULL` is ignored. Returns 0 on success, or -1 on error (`EINVAL` for memory outside the arena, `EBADF` for memory that was already free).
+- **`void name##_on_fork(void *ignored)`** — resets the allocator's lock. Call it in the child process after `fork`.
+
+`old_bytes` and `bytes` must be the length used when the memory was allocated (or last resized). A wrong length or a double free may corrupt other allocations.
+
+### Example
+
+```c
+FIO_STATIC_PAGE_ALLOC_DEF(FIO_SFUNC, my_pages, 12, (size_t)1 << 20)
+
+void work(void) {
+  uint8_t *buf = my_pages_alloc(10000, 0); /* three zeroed 4 KiB pages */
+  if (!buf)
+    return;
+  /* ... */
+  my_pages_free(buf, 10000);
+}
+```
+
+### Thread Safety
+
+Different allocations can be used from different threads. Calls that use the same allocation must be synchronized by the caller.
 # String and Buffer Information
 
 Lightweight descriptors for byte ranges. They are defined in [`./000 core.h`](./000%20core.h) and are used throughout the library to pass around strings and buffers without taking ownership.
@@ -2870,12 +2870,7 @@ Convert an `fio_str_info_s` to an `fio_buf_info_s`, dropping the capacity.
 Creates a stack-allocated `fio_str_info_s` named `name` with `capacity` writable bytes. The macro allocates `capacity + 1` bytes so a trailing NUL guard is always present, and initializes `name.buf` and `name.capa`.
 
 ```c
-#define FIO_STR_INFO_TMP_VAR(name, capacity) \
-  char fio___stack_mem___##name[(capacity) + 1]; \
-  fio___stack_mem___##name[0] = 0; /* guard */ \
-  fio_str_info_s name = (fio_str_info_s) { \
-    .buf = fio___stack_mem___##name, .capa = (capacity) \
-  }
+#define FIO_STR_INFO_TMP_VAR(name, capacity) /* ... */
 ```
 
 Use this when a function needs a writable working buffer that normally fits on the stack but may be reallocated by downstream helpers. `capacity` should be a compile-time constant: a runtime value creates an unchecked variable-length array, so never derive it from untrusted input.
@@ -2885,8 +2880,7 @@ Use this when a function needs a writable working buffer that normally fits on t
 Returns a true value if the temporary variable `name` no longer points to its original stack buffer, which indicates that a helper reallocated the memory onto the heap.
 
 ```c
-#define FIO_STR_INFO_TMP_IS_REALLOCATED(name) \
-  (fio___stack_mem___##name != name.buf)
+#define FIO_STR_INFO_TMP_IS_REALLOCATED(name) /* ... */
 ```
 
 If this returns true, the buffer must eventually be freed by whatever allocator the helper used (usually the facil.io allocator or the override set via `FIO_MEM_REALLOC`).
@@ -3509,6 +3503,9 @@ Most defaults are guarded with `#ifndef`; define them before including the heade
 - **`FIO_MEM_PAGE_SIZE_LOG`** — Log₂ of the OS memory page size. The memory allocator uses this to round allocations and map memory efficiently.
   Default: `12` (4096-byte pages).
   Change it if you are targeting a system with a different page size.
+- **`FIO_CACHE_LINE_SIZE`** — Bytes per CPU cache line (most likely). Used to size and align `fio_lock_line_s` and to separate data that different threads write.
+  Default: `__GCC_DESTRUCTIVE_SIZE` when the compiler provides it, otherwise `128` on 64-bit ARM (`__aarch64__`, `_M_ARM64`) and `__powerpc64__`, otherwise `64`.
+  Override it when targeting a CPU with a different line size. It must be a power of 2 and a multiple of `sizeof(size_t)`.
 - **`FIO_STATIC_ALLOC_SAFE_CONCURRENCY_MAX`** — Default slot count for selected internal `FIO_STATIC_ALLOC_DEF` invocations (default: `256`). The macro does not use this setting implicitly; pass it explicitly as the fourth argument where appropriate.
 
 ### Concurrency
@@ -4312,46 +4309,6 @@ FIO_IFUNC int array_name_remove(array_name_s *a, array_type obj);
 Zeros the matching element and marks its index-map slot as freed. Returns `0` on success, `-1` if not found.
 
 Removal requires a zeroed element to be invalid; maps where it is valid (e.g., `FIO_IMAP_ALWAYS_VALID`) always return `-1`.
-
-### Internal Seeker Types
-
-#### `fio___imapN_seeker_s`
-
-```c
-typedef struct {
-  uintN_t pos;
-  uintN_t ipos;
-  uintN_t set_val;
-  bool is_valid;
-} fio___imapN_seeker_s;
-```
-
-Where `N` is `8`, `16`, `32`, or `64`. Low-level seeker used by other STL internals.
-
-#### `fio___imapN_seek`
-
-```c
-FIO_SFUNC fio___imapN_seeker_s fio___imapN_seek(
-    void *ary,
-    uintN_t *imap,
-    const uintN_t capa_bits,
-    void *pobj,
-    uintN_t hash,
-    bool cmp_fn(void *arry, void *obj, uintN_t indx),
-    const size_t max_attempts);
-```
-
-Low-level seek through an index map. Generally used internally.
-
-#### `fio___imapN_set`
-
-```c
-FIO_IFUNC void fio___imapN_set(uintN_t *imap,
-                               uintN_t ipos,
-                               uintN_t set_val);
-```
-
-Writes `set_val` into `imap[ipos]`.
 
 ### Example
 
@@ -6050,9 +6007,8 @@ recover the same parser instance.
 Once chunk parsing starts, `fio_http1_expected` may instead report the current
 chunk size or remaining chunk bytes.
 
-The header also defines `FIO___HTTP1_BODY_NOT_ALLOWED` as an internal sentinel
-for methods / states where a body should not be read. User code should rely on
-`fio_http1_expected(p) == 0` instead of using that internal macro.
+When a body should not be read for the current method / state, user code should
+rely on `fio_http1_expected(p) == 0`.
 
 ---
 
@@ -7196,7 +7152,7 @@ Returns the peer's numeric host when `with_port` is `false`, or its `host:port` 
 
 On Windows, the module initializes WinSock in a constructor and stores direct function pointers loaded from `Ws2_32.dll`. Wrapper functions translate common WinSock errors into `errno` values.
 
-The `fio___sock_wsa*` helpers are internal implementation details, not regular application API. Tiny dragons; leave them napping.
+The WinSock helpers behind these wrappers are internal implementation details, not regular application API. Tiny dragons; leave them napping.
 
 ### Ownership and Thread-Safety
 
@@ -7628,9 +7584,6 @@ Nearby context: [IO and HTTP overview](./400 io-overview.md), the neighboring
   frames.
 - WebSocket close code, event type, opcode, RSV, parser state, flag, and error
   constants.
-
-The implementation also defines helpers named with `fio___websocket...`; those
-are private implementation details.
 
 ---
 
@@ -8183,20 +8136,13 @@ FIO_CLI_PRINT_HEADER("Network Options:")
 #### `fio_cli_start`
 
 ```c
-#define fio_cli_start(argc, argv, unnamed_min, unnamed_max, description, ...)  \
-  fio_cli_start((argc),                                                        \
-                (argv),                                                        \
-                (unnamed_min),                                                 \
-                (unnamed_max),                                                 \
-                (description),                                                 \
-                (fio___cli_line_s[]){__VA_ARGS__, {0}})
-
-SFUNC void fio_cli_start FIO_NOOP(int argc,
-                                  char const *argv[],
-                                  int unnamed_min,
-                                  int unnamed_max,
-                                  char const *description,
-                                  fio___cli_line_s *arguments);
+/* macro: argument lines are collected into an internal array */
+void fio_cli_start(int argc,
+                   char const *argv[],
+                   int unnamed_min,
+                   int unnamed_max,
+                   char const *description,
+                   ...);
 ```
 
 Parses `argv` into a dictionary of named and unnamed arguments, then prints help and exits on `-h`, `-?`, `-help`, or `--help` (status 0). Invalid input prints help and exits nonzero. A new call clears any previous CLI parse; `fio_cli_start` copies the description, argument lines, and application name for later help rendering. Duplicate alias declarations must refer to the same option and type. Returned value pointers remain borrowed and are invalidated by replacement, a new start, or `fio_cli_end`.
@@ -8828,6 +8774,325 @@ int main(void) {
 ```
 
 ------------------------------------------------------------
+# Task and Timer Queues
+
+```c
+#define FIO_QUEUE
+#include "fio-stl.h"
+```
+
+A thread-safe MPMC task queue built from linked task blocks, plus a timer queue that moves due events into a task queue. Worker threads can be attached to drain the queue in the background.
+
+---
+
+## Configuration
+
+#### `FIO_QUEUE_RESERVED_TASK_COUNT`
+
+```c
+#define FIO_QUEUE_RESERVED_TASK_COUNT 524288
+```
+
+The number of tasks reserved in a static, process-wide pool of task blocks (shared by all queues). Each block fits a 4 KiB page.
+
+Blocks are allocated lazily: a queue owns no block until its first push. When a queue drains, it keeps its last block for reuse; `fio_queue_destroy` frees it.
+
+#### `FIO_QUEUE_DYNAMIC_ALLOC`
+
+```c
+#define FIO_QUEUE_DYNAMIC_ALLOC 1
+```
+
+If true, a push that finds the static pool exhausted (after a few retries) allocates the block from the heap (`FIO_MEM_REALLOC_`). If false, such a push fails (returns `-1`).
+---
+
+## Task Queue Types
+
+#### `fio_queue_task_s`
+
+```c
+typedef struct {
+  void (*fn)(void *, void *);
+  void *udata1;
+  void *udata2;
+} fio_queue_task_s;
+```
+
+A single task. `fn` receives both `udata` pointers. Tasks with `fn == NULL` are ignored.
+
+#### `fio_queue_s`
+
+```c
+typedef struct {
+  struct {
+    fio_lock_i lock[/* a cache line */];
+    fio_queue_task_s *volatile tasks; /* NULL until the first push */
+    volatile size_t pos;
+    char padding___[/* to the next cache line */];
+  } head, tail;
+  fio_lock_i lock[/* a cache line */]; /* consumers (workers) list lock */
+  FIO_LIST_NODE consumers;
+  volatile size_t sleepers;
+} fio_queue_s;
+```
+
+Queue object. Treat as opaque. Allocate it statically, on the stack, or embed it in another object. Producers (`head`) and consumers (`tail`) use separate locks on separate cache lines, so pushing and popping don't contend. The struct isn't aligned, so it doesn't need an aligned allocator.
+
+---
+
+## Task Queue API
+
+#### `FIO_QUEUE_STATIC_INIT`
+
+```c
+#define FIO_QUEUE_STATIC_INIT(queue) /* ... */
+```
+
+Static initializer for a global queue. It allocates nothing: the first push allocates a task block.
+
+#### `fio_queue_init`
+
+```c
+FIO_IFUNC void fio_queue_init(fio_queue_s *q);
+```
+
+Initializes `q` in place. Allocates nothing. Don't call it on a queue that holds blocks (use `fio_queue_destroy`), or the blocks leak.
+
+#### `fio_queue_destroy`
+
+```c
+SFUNC void fio_queue_destroy(fio_queue_s *q);
+```
+
+Stops and joins workers, frees all task blocks, and re-initializes `q`. Pending tasks are performed only if the queue has workers (see `fio_queue_workers_join`); otherwise they are discarded without being performed. After destruction the queue may be reused.
+
+#### `fio_queue_push`
+
+```c
+SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
+#define fio_queue_push(q, ...) \
+  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
+```
+
+Pushes a task to the tail of the queue. The macro accepts named arguments.
+
+**Returns:** `0` on success, `-1` on memory error.
+
+```c
+fio_queue_push(&q, .fn = my_task, .udata1 = arg);
+```
+
+#### `fio_queue_perform`
+
+```c
+SFUNC int fio_queue_perform(fio_queue_s *q);
+```
+
+Pops and performs one task. Returns `-1` if the queue was empty.
+
+#### `fio_queue_perform_try`
+
+```c
+SFUNC int fio_queue_perform_try(fio_queue_s *q);
+```
+
+Like `fio_queue_perform`, but doesn't wait for the consumer lock: returns `-1` if the queue was empty or another thread was popping a task.
+
+#### `fio_queue_perform_all`
+
+```c
+SFUNC void fio_queue_perform_all(fio_queue_s *q);
+```
+
+Performs every task currently in the queue.
+
+#### `fio_queue_is_empty`
+
+```c
+FIO_IFUNC bool fio_queue_is_empty(fio_queue_s *q);
+```
+
+Returns `true` if the queue appears empty. This is an unguarded probe: under concurrency the result may be stale by the time it returns.
+
+---
+
+## Worker Threads
+
+#### `fio_queue_workers_add`
+
+```c
+SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
+```
+
+Spawns `count` consumer threads that automatically perform tasks as they arrive. Idle threads spin briefly, then sleep on a condition variable. A push wakes a sleeping worker; a woken worker that finds more tasks wakes another.
+
+**Returns:** `0` on success, `-1` on thread creation failure.
+
+#### `fio_queue_workers_stop`
+
+```c
+SFUNC size_t fio_queue_workers_stop(fio_queue_s *q);
+```
+
+Signals all workers to stop. Returns immediately without waiting.
+
+Pending tasks may remain in the queue (they can be performed later using `fio_queue_perform_all` or discarded by `fio_queue_destroy`).
+
+**Returns:** the number of worker groups signaled (one per successful `fio_queue_workers_add` call still attached to the queue).
+
+#### `fio_queue_workers_join`
+
+```c
+SFUNC void fio_queue_workers_join(fio_queue_s *q);
+```
+
+Signals workers to stop and blocks until they terminate.
+
+If the queue had workers, any pending tasks are performed before the function returns (so `fio_queue_destroy`, which calls `fio_queue_workers_join`, drains a queue that has workers). A queue without workers is not drained: `fio_queue_destroy` on such a queue discards pending tasks without performing them.
+
+#### `fio_queue_workers_wake`
+
+```c
+SFUNC void fio_queue_workers_wake(fio_queue_s *q);
+```
+
+Wakes a worker per worker group (woken workers wake others while tasks remain). Pushes wake sleeping workers automatically.
+
+---
+
+## Timer Queue Types
+
+#### `fio_timer_queue_s`
+
+```c
+typedef struct { /* internal */ } fio_timer_queue_s;
+```
+
+Opaque timer queue. Initialize with `FIO_TIMER_QUEUE_INIT`.
+
+#### `FIO_TIMER_QUEUE_INIT`
+
+```c
+#define FIO_TIMER_QUEUE_INIT /* ... */
+```
+
+Static initializer for a timer queue.
+
+#### `fio_timer_schedule_args_s`
+
+```c
+typedef struct {
+  int (*fn)(void *, void *);
+  void *udata1;
+  void *udata2;
+  void (*on_finish)(void *, void *);
+  uint32_t every;
+  int32_t repetitions;
+  int64_t start_at;
+} fio_timer_schedule_args_s;
+```
+
+Timer schedule arguments.
+
+**Members:**
+- `fn` — callback. Return non-zero to stop the timer.
+- `udata1`, `udata2` — opaque data passed to `fn` and `on_finish`.
+- `on_finish` — called when the timer stops.
+- `every` — interval in milliseconds.
+- `repetitions` — repeat count; `-1` means forever.
+- `start_at` — base time in milliseconds; `0` uses `fio_time_milli()`.
+
+---
+
+## Timer Queue API
+
+#### `fio_timer_schedule`
+
+```c
+SFUNC void fio_timer_schedule(fio_timer_queue_s *timer_queue,
+                              fio_timer_schedule_args_s args);
+#define fio_timer_schedule(timer_queue, ...) \
+  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
+```
+
+Adds a timed event to the timer queue. The macro accepts named arguments.
+
+```c
+fio_timer_schedule(&timers,
+                   .fn = tick,
+                   .udata1 = ctx,
+                   .every = 1000,
+                   .repetitions = -1);
+```
+
+#### `fio_timer_push2queue`
+
+```c
+SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
+                                  fio_timer_queue_s *timer_queue,
+                                  int64_t now_in_milliseconds);
+```
+
+Moves all due timer events into `queue`. Pass `0` for `now_in_milliseconds` to use `fio_time_milli()`.
+
+If `queue` cannot grow (no memory), the remaining due events stay scheduled and are moved by a later call; none is dropped.
+
+**Returns:** number of timers pushed.
+
+#### `fio_timer_next_at`
+
+```c
+FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue);
+```
+
+Returns the due time of the next event, or `INT64_MAX` if the queue is empty.
+
+#### `fio_timer_destroy`
+
+```c
+SFUNC void fio_timer_destroy(fio_timer_queue_s *timer_queue);
+```
+
+Cancels all pending timers. Do not free the timer queue while timer tasks may still be queued in a `fio_queue_s`, because repeating timers reschedule themselves.
+
+---
+
+## Example
+
+```c
+#define FIO_QUEUE
+#include "fio-stl.h"
+
+void work(void *a, void *b) {
+  (void)a; (void)b;
+  fprintf(stderr, "working\n");
+}
+
+int tick(void *a, void *b) {
+  (void)a; (void)b;
+  fprintf(stderr, "tick\n");
+  return 0;
+}
+
+int main(void) {
+  fio_queue_s q = {0};
+  fio_queue_init(&q);
+
+  fio_queue_push(&q, .fn = work);
+  fio_queue_perform(&q);
+
+  fio_timer_queue_s t = FIO_TIMER_QUEUE_INIT;
+  fio_timer_schedule(&t, .fn = tick, .every = 100, .repetitions = 3);
+  fio_timer_push2queue(&q, &t, 0);
+  fio_queue_perform_all(&q);
+
+  fio_timer_destroy(&t);
+  fio_queue_destroy(&q);
+  return 0;
+}
+```
+
+------------------------------------------------------------
 # String Core
 
 ```c
@@ -9037,7 +9302,7 @@ Useful for values that arrive as text (query strings, form fields). Keep the ori
 #### `fio_string_printf`
 
 ```c
-SFUNC FIO___PRINTF_STYLE(3, 0) int fio_string_printf(
+SFUNC int fio_string_printf(
     fio_str_info_s *dest,
     fio_string_realloc_fn reallocate,
     const char *format,
@@ -9049,7 +9314,7 @@ Appends formatted output, growing the buffer as needed.
 #### `fio_string_vprintf`
 
 ```c
-SFUNC FIO___PRINTF_STYLE(3, 0) int fio_string_vprintf(
+SFUNC int fio_string_vprintf(
     fio_str_info_s *dest,
     fio_string_realloc_fn reallocate,
     const char *format,
@@ -10700,12 +10965,11 @@ The public API is documented in [`102 poll api.md`](./102%20poll%20api.md). This
 ```c
 struct fio_poll_s {
   fio_poll_settings_s settings;
-  fio___poll_map_s map;
-  FIO___LOCK_TYPE lock;
+  /* internal */
 };
 ```
 
-The poll backend keeps monitored descriptors in an internal imap (`fio___poll_map_s`) and snapshots its armed flags before each `poll()` call. Descriptors added or re-armed during `fio_poll_review` update the retained map directly; surviving one-shot flags are restored when the call returns.
+The poll backend keeps monitored descriptors in an internal index map and snapshots its armed flags before each `poll()` call. Descriptors added or re-armed during `fio_poll_review` update the retained map directly; surviving one-shot flags are restored when the call returns.
 
 `fio_poll_forget` removes the descriptor from the retained map. Each new registration has a generation token, preventing surviving snapshot flags from being restored even if the same numeric descriptor is re-registered during dispatch. It is not a cancellation guarantee: an event already returned by an in-flight `poll()` call may still be dispatched. This matches the epoll/kqueue backends, whose in-hand event lists always dispatch. As on every backend, `udata` lifetime during dispatch is the caller's responsibility (the facil.io IO layer only forgets from the reactor thread, never concurrently with a review).
 
@@ -10730,344 +10994,6 @@ Additional helper available only in the poll backend. Closes armed sockets and c
 - `POLLRDHUP` is used when available; otherwise the backend relies on `POLLHUP`, `POLLERR`, and `POLLNVAL` for close/error detection.
 - On Windows, `POLLPRI` is omitted because `WSAPoll` rejects it. A priority-only registration fails immediately with `EINVAL`; mixed priority and IN/OUT requests keep their supported flags.
 - Fired events are stripped from the descriptor’s flags (one-shot semantics). Surviving flags are restored after `poll()` returns only to the original registration generation.
-
-------------------------------------------------------------
-# Task and Timer Queues
-
-```c
-#define FIO_QUEUE
-#include "fio-stl.h"
-```
-
-A thread-safe task queue built from linked ring buffers, plus a timer queue that moves due events into a task queue. Worker threads can be attached to drain the queue in the background.
-
----
-
-## Configuration
-
-#### `FIO_QUEUE_TASKS_PER_ALLOC`
-
-```c
-#define FIO_QUEUE_TASKS_PER_ALLOC 168 /* 338 on 32-bit */
-```
-
-Tasks per ring-buffer chunk. The default sizes each heap-allocated chunk to fit a 4 KiB page (4048 bytes on 64-bit, 4068 on 32-bit systems). `fio_queue_s` embeds one chunk plus its own fields, so it is somewhat larger than a page. Must not exceed 65535.
-
----
-
-## Task Queue Types
-
-#### `fio_queue_task_s`
-
-```c
-typedef struct {
-  void (*fn)(void *, void *);
-  void *udata1;
-  void *udata2;
-} fio_queue_task_s;
-```
-
-A single task. `fn` receives both `udata` pointers. Tasks with `fn == NULL` are ignored.
-
-#### `fio_queue_s`
-
-```c
-typedef struct {
-  fio___task_ring_s *r;
-  fio___task_ring_s *w;
-  uint32_t count;
-  FIO___LOCK_TYPE lock;
-  FIO_LIST_NODE consumers;
-  fio___task_ring_s mem;
-} fio_queue_s;
-```
-
-Queue object. Treat as opaque. Allocate on the stack or with `fio_queue_new`.
-
----
-
-## Task Queue API
-
-#### `FIO_QUEUE_STATIC_INIT`
-
-```c
-#define FIO_QUEUE_STATIC_INIT(queue) /* ... */
-```
-
-Static initializer for a global queue. Prefer `fio_queue_init` at runtime when possible — it initializes only the bytes that matter.
-
-#### `fio_queue_init`
-
-```c
-FIO_IFUNC void fio_queue_init(fio_queue_s *q);
-```
-
-Initializes `q` in place.
-
-#### `fio_queue_destroy`
-
-```c
-SFUNC void fio_queue_destroy(fio_queue_s *q);
-```
-
-Frees ring buffers, stops and joins workers, and re-initializes `q`. Pending tasks are performed only if the queue has workers (see `fio_queue_workers_join`); otherwise they are discarded without being performed. After destruction the queue may be reused, but on some platforms the lock may need explicit re-initialization.
-
-#### `fio_queue_new`
-
-```c
-SFUNC fio_queue_s *fio_queue_new(void);
-```
-
-Allocates and initializes a queue on the heap.
-
-#### `fio_queue_free`
-
-```c
-SFUNC void fio_queue_free(fio_queue_s *q);
-```
-
-Destroys `q` and frees the queue object itself.
-
-#### `fio_queue_push`
-
-```c
-SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
-#define fio_queue_push(q, ...) \
-  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
-```
-
-Pushes a task to the tail of the queue. The macro accepts named arguments.
-
-**Returns:** `0` on success, `-1` on memory error.
-
-```c
-fio_queue_push(&q, .fn = my_task, .udata1 = arg);
-```
-
-#### `fio_queue_push_urgent`
-
-```c
-SFUNC int fio_queue_push_urgent(fio_queue_s *q, fio_queue_task_s task);
-#define fio_queue_push_urgent(q, ...) \
-  fio_queue_push_urgent((q), (fio_queue_task_s){__VA_ARGS__})
-```
-
-Pushes a task to the head of the queue (LIFO).
-
-**Returns:** `0` on success, `-1` on memory error.
-
-#### `fio_queue_pop`
-
-```c
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q);
-```
-
-Removes and returns the next task (FIFO). The returned task has `fn == NULL` if the queue was empty.
-
-#### `fio_queue_perform`
-
-```c
-SFUNC int fio_queue_perform(fio_queue_s *q);
-```
-
-Pops and performs one task. Returns `-1` if the queue was empty.
-
-#### `fio_queue_perform_all`
-
-```c
-SFUNC void fio_queue_perform_all(fio_queue_s *q);
-```
-
-Performs every task currently in the queue.
-
-#### `fio_queue_count`
-
-```c
-FIO_IFUNC uint32_t fio_queue_count(fio_queue_s *q);
-```
-
-Returns the number of pending tasks.
-
----
-
-## Worker Threads
-
-#### `fio_queue_workers_add`
-
-```c
-SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
-```
-
-Spawns `count` consumer threads that automatically perform tasks as they arrive. Threads sleep on a condition variable when idle.
-
-**Returns:** `0` on success, `-1` on thread creation failure.
-
-#### `fio_queue_workers_stop`
-
-```c
-SFUNC size_t fio_queue_workers_stop(fio_queue_s *q);
-```
-
-Signals all workers to stop. Returns immediately without waiting.
-
-Pending tasks may remain in the queue (they can be performed later using `fio_queue_perform_all` or discarded by `fio_queue_destroy`).
-
-**Returns:** the number of worker groups signaled (one per successful `fio_queue_workers_add` call still attached to the queue).
-
-#### `fio_queue_workers_join`
-
-```c
-SFUNC void fio_queue_workers_join(fio_queue_s *q);
-```
-
-Signals workers to stop and blocks until they terminate.
-
-If the queue had workers, any pending tasks are performed before the function returns (so `fio_queue_destroy`, which calls `fio_queue_workers_join`, drains a queue that has workers). A queue without workers is not drained: `fio_queue_destroy` on such a queue discards pending tasks without performing them.
-
-#### `fio_queue_workers_wake`
-
-```c
-SFUNC void fio_queue_workers_wake(fio_queue_s *q);
-```
-
-Wakes all workers to check for new tasks. Called automatically on push.
-
----
-
-## Timer Queue Types
-
-#### `fio_timer_queue_s`
-
-```c
-typedef struct {
-  fio___timer_event_s *next;
-  FIO___LOCK_TYPE lock;
-} fio_timer_queue_s;
-```
-
-Opaque timer queue.
-
-#### `FIO_TIMER_QUEUE_INIT`
-
-```c
-#define FIO_TIMER_QUEUE_INIT /* ... */
-```
-
-Static initializer for a timer queue.
-
-#### `fio_timer_schedule_args_s`
-
-```c
-typedef struct {
-  int (*fn)(void *, void *);
-  void *udata1;
-  void *udata2;
-  void (*on_finish)(void *, void *);
-  uint32_t every;
-  int32_t repetitions;
-  int64_t start_at;
-} fio_timer_schedule_args_s;
-```
-
-Timer schedule arguments.
-
-**Members:**
-- `fn` — callback. Return non-zero to stop the timer.
-- `udata1`, `udata2` — opaque data passed to `fn` and `on_finish`.
-- `on_finish` — called when the timer stops.
-- `every` — interval in milliseconds.
-- `repetitions` — repeat count; `-1` means forever.
-- `start_at` — base time in milliseconds; `0` uses `fio_time_milli()`.
-
----
-
-## Timer Queue API
-
-#### `fio_timer_schedule`
-
-```c
-SFUNC void fio_timer_schedule(fio_timer_queue_s *timer_queue,
-                              fio_timer_schedule_args_s args);
-#define fio_timer_schedule(timer_queue, ...) \
-  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
-```
-
-Adds a timed event to the timer queue. The macro accepts named arguments.
-
-```c
-fio_timer_schedule(&timers,
-                   .fn = tick,
-                   .udata1 = ctx,
-                   .every = 1000,
-                   .repetitions = -1);
-```
-
-#### `fio_timer_push2queue`
-
-```c
-SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
-                                  fio_timer_queue_s *timer_queue,
-                                  int64_t now_in_milliseconds);
-```
-
-Moves all due timer events into `queue`. Pass `0` for `now_in_milliseconds` to use `fio_time_milli()`.
-
-If `queue` cannot grow (no memory), the remaining due events stay scheduled and are moved by a later call; none is dropped.
-
-**Returns:** number of timers pushed.
-
-#### `fio_timer_next_at`
-
-```c
-FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue);
-```
-
-Returns the due time of the next event, or `INT64_MAX` if the queue is empty.
-
-#### `fio_timer_destroy`
-
-```c
-SFUNC void fio_timer_destroy(fio_timer_queue_s *timer_queue);
-```
-
-Cancels all pending timers. Do not free the timer queue while timer tasks may still be queued in a `fio_queue_s`, because repeating timers reschedule themselves.
-
----
-
-## Example
-
-```c
-#define FIO_QUEUE
-#include "fio-stl.h"
-
-void work(void *a, void *b) {
-  (void)a; (void)b;
-  fprintf(stderr, "working\n");
-}
-
-int tick(void *a, void *b) {
-  (void)a; (void)b;
-  fprintf(stderr, "tick\n");
-  return 0;
-}
-
-int main(void) {
-  fio_queue_s q = {0};
-  fio_queue_init(&q);
-
-  fio_queue_push(&q, .fn = work);
-  fio_queue_perform(&q);
-
-  fio_timer_queue_s t = FIO_TIMER_QUEUE_INIT;
-  fio_timer_schedule(&t, .fn = tick, .every = 100, .repetitions = 3);
-  fio_timer_push2queue(&q, &t, 0);
-  fio_queue_perform_all(&q);
-
-  fio_timer_destroy(&t);
-  fio_queue_destroy(&q);
-  return 0;
-}
-```
 
 ------------------------------------------------------------
 # Packet Data Stream
@@ -11736,7 +11662,7 @@ The crypto slice is a small, zero-dependency toolbox for code that needs to hash
 | Asymmetric | [Ed25519 & X25519](./154%20ed25519.md), [P-256](./154%20p256.md), [P-384](./154%20p384.md), [RSA](./155%20rsa.md) | Signatures, key exchange, ECIES-style X25519 encryption, and RSA signatures for TLS-style use cases. |
 | PKI | [ASN.1 DER](./155%20der.md), [X.509](./155%20x509.md), [PEM](./156%20pem.md) | DER/PEM parsing, certificate fields, hostname checks, signature checks, and certificate chain validation helpers. |
 | KDF | [HKDF](./152%20hkdf.md), [Argon2](./159%20argon2.md), [Lyra2](./159%20lyra2.md), [OTP](./159%20otp.md), [Secrets](./159%20secret.md) | Key derivation, password hashing, TOTP codes, and hashing a process secret into a stable internal value. |
-| Post-Quantum | [ML-KEM-768](./156%20mlkem.md) | ML-KEM-768 key encapsulation and the X25519MLKEM768 hybrid key exchange shape used by TLS drafts. |
+| Post-Quantum | [ML-KEM-768](./156%20mlkem.md), [ML-DSA-44](./156%20mldsa.md) | ML-KEM-768 key encapsulation and the X25519MLKEM768 hybrid key exchange shape used by TLS drafts; pure ML-DSA-44 (FIPS 204) signatures without heap use. |
 
 ## The Shared AEAD Shape
 
@@ -13545,7 +13471,8 @@ Generates a random P-384 key pair.
 
 - `secret_key` receives a 48-byte big-endian scalar in `[1, n-1]`.
 - `public_key` receives `0x04 || x || y` (97 bytes).
-- Returns `0` on success, `-1` on NULL arguments or a failing random source (the secret key is then zeroed).
+- Draws random scalars (`fio_rand_bytes_secure`, falling back to `fio_rand_bytes`) until one is in range, at most 100 draws. A uniform draw is out of range with probability about 2^-190, so exhausting the limit means the random source is broken (for example, constant output).
+- Returns `0` on success, `-1` on NULL arguments or after 100 out-of-range draws (the secret key is then zeroed).
 
 ### `fio_p384_public_key`
 
@@ -13644,14 +13571,19 @@ int verify_cert_sig(const uint8_t *sig,
 
 The implementation uses 6 × 64-bit limbs for field elements, Jacobian coordinates for point work, P-384-specific modular reduction, and a double-scalar multiplication path for ECDSA verification.
 
-Secret scalars (signing nonces, secret keys) go through a constant-time path, the same design as P-256:
+Secret scalars (signing nonces, secret keys) go through a path written to be constant-time, the same design as P-256:
 
 - scalar multiplication is a Montgomery ladder over all 384 bits with masked conditional swaps and branch-free (mask-selecting) point doubling and mixed addition;
-- field reduction folds the high half with two signed carry passes (`2^384 = 2^128 + 2^96 - 2^32 + 1 mod p`) followed by one branch-free conditional subtraction of `p`;
+- field reduction folds the high half twice on 64-bit limbs using `2^384 = 2^128 + 2^96 - 2^32 + 1 mod p`, folds the last carry with a masked add, then does one branch-free conditional subtraction of `p`;
 - scalar reduction modulo `n` uses Barrett reduction (fixed two correction rounds) and inversion uses Fermat's little theorem with a fixed exponent;
-- range checks on secret values (`0 < d < n`, `0 < k < n`) are branch-free comparisons, and secret temporaries are wiped before returning.
+- range checks on secret values (`0 < d < n`, `0 < k < n`) are branch-free comparisons, and secret temporaries are wiped before returning;
+- every secret mask passes through a value barrier (`fio___p384_ct_opaque`: an empty `asm` register constraint on GCC/clang, a `volatile` round trip elsewhere) to inhibit the optimizer from turning mask selection back into branches; in the reviewed configurations below, the masks were retained.
 
-Verification works on public data only and keeps a faster variable-time double-scalar multiplication. No timing measurements back the constant-time claim; it is a property of the code's structure (no secret-dependent branches or memory indexing), not an audited guarantee.
+Expected, non-secret branches remain: loop counters, the public message hash, and the outcome of a rejected attempt (nonce out of range, `R` at infinity, `r == 0` or `s == 0`; only the event is revealed and the attempt is discarded) or of an invalid key.
+
+Verification works on public data only and keeps a faster variable-time double-scalar multiplication.
+
+Scope of the constant-time property: it is a design property checked by disassembly review of `-O3` builds on Apple clang 21 (arm64, x86_64), Linux clang 18 and GCC 13 (arm64) and GCC 15 (x86_64). Outside documented validity/rejection decisions and accepted-output processing, no secret-dependent branches or secret-indexed accesses were found in the reviewed builds. It is not a timing measurement, an audit, or a guarantee for other compilers, flags or targets. The `volatile` fallback (e.g. MSVC) was not reviewed on those compilers. The library does not enable arm64 DIT (data-independent timing) mode.
 
 ------------------------------------------------------------
 # ASN.1 DER
@@ -13710,13 +13642,20 @@ OIDs. Oversized OIDs (content > 15 bytes) simply never match, which is safe:
 AlgorithmIdentifier OIDs are attacker-controlled and RFC 5280 requires exact
 match.
 
-Build a value once per parsed element with `fio___der_oid_value` (internal),
-then compare it against any number of constants with `fio___der_oid_eq`
-(internal) - two u64-lane `==` comparisons, no memcmp, no call:
+### `fio_der_oid_value` / `fio_der_oid_eq`
 
 ```c
-fio_u128 oid = fio___der_oid_value(&elem); /* build ONCE per element */
-if (fio___der_oid_eq(oid, FIO_X509_OID_COMMON_NAME)) { /* ... */ }
+FIO_IFUNC fio_u128 fio_der_oid_value(const fio_der_element_s *elem);
+FIO_IFUNC int fio_der_oid_eq(fio_u128 a, fio_u128 b);
+```
+
+Build a value once per parsed element with `fio_der_oid_value`, then compare it
+against any number of constants with `fio_der_oid_eq` (two 64-bit compares).
+An invalid or oversized OID builds a value that never matches.
+
+```c
+fio_u128 oid = fio_der_oid_value(&elem); /* build ONCE per element */
+if (fio_der_oid_eq(oid, FIO_X509_OID_COMMON_NAME)) { /* ... */ }
 ```
 
 ## Parsing
@@ -13866,9 +13805,13 @@ SFUNC size_t fio_der_encode_boolean(uint8_t *buf, int value);
 
 These write DER length fields, positive integers, `NULL`, and booleans. `fio_der_encode_integer` expects big-endian integer bytes and adds the leading zero byte when DER needs one to keep the integer positive.
 
-OIDs are encoded with the internal `fio___der_encode_oid(buf, fio_u128 oid)`,
-which TLV-wraps an OID value (see OID Values above) without any dot-string
-parsing.
+```c
+SFUNC size_t fio_der_encode_oid(uint8_t *buf, fio_u128 oid);
+```
+
+Encodes an OID TLV from an OID value (see OID Values above); there is no
+dot-string parsing. Pass `buf == NULL` to compute the length. Returns the number
+of bytes written / needed, or `0` on error.
 
 ### String and Byte Encoders
 
@@ -13931,8 +13874,9 @@ void scan_sequence(const uint8_t *der, size_t der_len) {
   fio_der_element_s elem;
   while (fio_der_iterator_next(&it, &elem) == 0) {
     if (fio_der_is_tag(&elem, FIO_DER_OID)) {
-      fio_u128 oid = fio___der_oid_value(&elem);
-      /* compare with FIO_X509_OID_* constants via fio___der_oid_eq, or */
+      fio_u128 oid = fio_der_oid_value(&elem);
+      /* test oid using fio_der_oid_eq(oid, FIO_X509_OID_...) (FIO_X509) */
+      (void)oid;
       char dot[128];
       if (fio_der_parse_oid(&elem, dot, sizeof(dot)) > 0) {
         /* dotted string available for diagnostics */
@@ -14127,6 +14071,167 @@ int verify_pss(const uint8_t *sig,
 - For X.509 parsing, this module is normally used through [X.509](./155%20x509.md), which extracts the RSA key and dispatches verification.
 
 ------------------------------------------------------------
+# ML-DSA-44
+
+```c
+#define FIO_MLDSA
+#include "fio-stl.h"
+```
+
+ML-DSA is the FIPS 204 module-lattice digital signature algorithm. This module targets pure ML-DSA-44 (security category 2). HashML-DSA, ML-DSA-65/87, external-mu and streaming signing are out of scope.
+
+Selecting `FIO_MLDSA` also selects SHAKE (`FIO_SHA3`) and the random module (`FIO_RAND`). It is also part of the `FIO_CRYPTO` bundle.
+
+**Status:** this revision provides the ML-DSA-44 sizes, the message view type, key generation, signing and verification.
+
+Key generation, deterministic-mode signatures (internal test hook) and signature verification in both directions have been cross-checked against OpenSSL.
+
+During development, the implementation also passed all 70 pinned NIST ACVP-Server ML-DSA-44 pure-mode vectors (keyGen, deterministic and hedged sigGen, sigVer) and the pinned Wycheproof ML-DSA-44 sign and verify vectors. The `tests/mldsa-acvp` unit test re-checks 40 of the ACVP records offline (all 25 keyGen, 9 sigGen and 6 sigVer records). They come from a separately noticed NIST fixture in `tests/nist-acvp/`, which is test-only and not covered by the MIT license; see its `NOTICE.md`. The Wycheproof vectors are not shipped.
+
+This is not a CAVP/CMVP validation, conformance or broad interoperability claim, and no constant-time or timing guarantee is made.
+
+**Resources:** no heap memory.
+- The static scratch pool is four 51,328-byte slots plus pool state per translation unit. On the tested 64-bit layouts (arm64, x86-64) this measured 205,376 bytes; the exact size depends on the ABI and alignment.
+- Approximate stack use beyond the caller's frame was observed at about 3.4 KB for signing, 2.6 KB for verification and 2.0 KB for key generation (gcc and clang, -O0/-O3, arm64 and x86-64). These are observations on the tested configurations, not guarantees. `fio_mldsa44_public_key` was not measured by the stack probe; its static frames on macOS arm64 clang -O3 are 1,392 B plus 1,808 B for the shared derivation helper, plus SHAKE.
+- Add the stack frames of the system RNG and `memcpy`/`memset`.
+
+**Security note:** this implementation has not been independently audited.
+
+## ML-DSA-44 Sizes
+
+```c
+#define FIO_MLDSA44_PUBLICKEYBYTES 1312
+#define FIO_MLDSA44_SECRETKEYBYTES 2560
+#define FIO_MLDSA44_SIGBYTES       2420
+#define FIO_MLDSA44_SEEDBYTES      32
+#define FIO_MLDSA_CONTEXT_MAX      255
+```
+
+Parameters: `n = 256`, `q = 8380417`, `d = 13`, `k = 4`, `l = 4`, `eta = 2`, `tau = 39`, `gamma1 = 2^17`, `gamma2 = (q - 1) / 88`, `omega = 80`.
+
+## `fio_mldsa_msg_s`
+
+```c
+typedef struct {
+  fio_ubuf_info_s msg;
+  fio_ubuf_info_s ctx;
+} fio_mldsa_msg_s;
+```
+
+A borrowed message and context string. Both views are read-only for the duration of a call. A view's buffer may be `NULL` only when its length is zero, so a zeroed struct means an empty message with an empty context. The context string may hold at most `FIO_MLDSA_CONTEXT_MAX` bytes.
+
+## Key Generation
+
+Key generation uses no heap memory. Its working set lives in one of four static scratch slots per translation unit (about 50 KiB each, sized by signing; about 200 KiB in total). A slot is checked out for the duration of one call and wiped before it is released.
+
+Cleanup scope: the seed copy, SHAKE states, polynomial and product arrays and the scratch slot are wiped with `fio_secure_zero`. Small scalar, register and spill copies are not comprehensively erased, and caller-owned buffers (the seed passed to `fio_mldsa44_keypair_derand`, the returned `sk`) remain the caller's responsibility.
+
+#### `fio_mldsa44_keypair`
+
+```c
+int fio_mldsa44_keypair(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                        uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]);
+```
+
+Generates a key pair (FIPS 204 Algorithm 1) from a fresh random 32 byte seed. The seed comes from `fio_rand_bytes_secure`, falling back to `fio_rand_bytes` if the secure source fails.
+
+Returns `0` on success. Returns `-1` when an argument is `NULL`; on failure each non-`NULL` output is zeroed. `pk` and `sk` must not overlap.
+
+#### `fio_mldsa44_keypair_derand`
+
+```c
+int fio_mldsa44_keypair_derand(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                               uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                               const uint8_t seed[FIO_MLDSA44_SEEDBYTES]);
+```
+
+Derives a key pair from a 32 byte seed (FIPS 204 Algorithm 6, `ML-DSA.KeyGen_internal`). The same seed always yields the same key pair. The seed is secret key material and should be protected like the secret key.
+
+Returns `0` on success. Returns `-1` when an argument is `NULL`; on failure each non-`NULL` output is zeroed. `pk`, `sk` and `seed` must not overlap.
+
+Example:
+
+```c
+uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES];
+uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES];
+if (fio_mldsa44_keypair(pk, sk))
+  return -1; /* NULL argument */
+/* ... */
+fio_secure_zero(sk, sizeof(sk));
+```
+
+#### `fio_mldsa44_public_key`
+
+```c
+int fio_mldsa44_public_key(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                           const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]);
+```
+
+Derives the public key of an expanded secret key (the 2560 byte `skEncode` form, also called `expandedKey` in RFC 9881) and checks the key's t0 / tr consistency. It applies the FIPS 204 Algorithm 6 steps to the decoded key:
+
+- rejects s1 / s2 coefficients outside [-2, 2];
+- recomputes t = NTT⁻¹(ExpandA(ρ) ∘ NTT(s1)) + s2 and (t1, t0′) = Power2Round(t);
+- encodes pk = pkEncode(ρ, t1);
+- requires t0′ to equal the stored t0 and H(pk, 64) to equal the stored tr.
+
+This is **not** full key validation. K and the originating seed cannot be checked from the expanded key, so a key with a replaced K still passes. When the seed is available, regenerate the key with `fio_mldsa44_keypair_derand` and compare it instead (RFC 9881 Section 8.2).
+
+Returns `0` on success. Returns `-1` when an argument is `NULL` or when the key fails a check; on failure a non-`NULL` `pk` is zeroed. `pk` and `sk` must not overlap. Uses one scratch slot and no heap memory; the slot is wiped before release. The comparisons run over all fields without early exit, and the call makes one final validity decision.
+
+## Signing
+
+Signing uses one scratch slot from the same four-slot pool and no heap memory. Each attempt is wiped after rejection and the whole slot is wiped before release.
+
+Cleanup scope: the decoded and NTT-transformed secret key, K, the random bytes, ρ″, SHAKE states and per-attempt data are wiped with `fio_secure_zero`. Small scalar, register and spill copies are not comprehensively erased; the caller's `sk` remains the caller's responsibility.
+
+#### `fio_mldsa44_sign`
+
+```c
+int fio_mldsa44_sign(uint8_t sig[FIO_MLDSA44_SIGBYTES],
+                     const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                     fio_mldsa_msg_s m);
+```
+
+Signs the message and context string in `m` with pure ML-DSA-44 (FIPS 204 Algorithm 2), hedged: 32 fresh random bytes come from `fio_rand_bytes_secure`, falling back to `fio_rand_bytes`. Repeated calls normally produce different, equally valid signatures.
+
+Returns `0` on success. Returns `-1` when `sig` or `sk` is `NULL`, when a view holds a `NULL` buffer with a non-zero length, when the context is longer than `FIO_MLDSA_CONTEXT_MAX`, when `sk` holds an s1 / s2 coefficient outside [-2, 2], or when 1024 attempts all fail (practically unreachable). On failure a non-`NULL` `sig` is zeroed.
+
+`sig` must not overlap `sk`, the message or the context. The secret key is not checked against its public key.
+
+Example:
+
+```c
+uint8_t sig[FIO_MLDSA44_SIGBYTES];
+fio_mldsa_msg_s m = {.msg = FIO_UBUF_INFO2((unsigned char *)data, len)};
+if (fio_mldsa44_sign(sig, sk, m))
+  return -1; /* bad argument, malformed sk or signing attempt limit */
+```
+
+## Verification
+
+Verification reads only public data (public key, signature, message and context). It uses one scratch slot from the same four-slot pool as key generation and wipes it before release.
+
+#### `fio_mldsa44_verify`
+
+```c
+int fio_mldsa44_verify(fio_ubuf_info_s sig,
+                       const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                       fio_mldsa_msg_s m);
+```
+
+Verifies a pure ML-DSA-44 signature (FIPS 204 Algorithm 3) over the message and context string in `m`. The signature view must hold exactly `FIO_MLDSA44_SIGBYTES` bytes; the length is checked here, so a wire buffer can be passed as is.
+
+Returns `0` when the signature is valid. Returns `-1` ("not verified") when the signature is invalid or malformed, when `sig.len` is wrong, when `sig.buf` or `pk` is `NULL`, when a view holds a `NULL` buffer with a non-zero length, or when the context is longer than `FIO_MLDSA_CONTEXT_MAX`. A `-1` result is therefore not proof that a signature is invalid.
+
+Inputs are only read and may overlap. `pk` must point to a complete public key; the code that imports it checks its wire length.
+
+Example:
+
+```c
+fio_mldsa_msg_s m = {.msg = FIO_UBUF_INFO2((unsigned char *)data, len)};
+if (fio_mldsa44_verify(FIO_UBUF_INFO2(sig, sig_len), pk, m))
+  return -1; /* not verified */
+```
 # ML-KEM-768
 
 ```c
@@ -14303,6 +14408,7 @@ It is non-allocating while parsing: `fio_x509_cert_s` stores pointers into the o
 
 - RSA, ECDSA P-256, ECDSA P-384, and Ed25519 public keys.
 - RSA PKCS#1 v1.5, RSA-PSS, ECDSA, and Ed25519 signature verification.
+- ML-DSA-44 public keys and signatures (RFC 9881), when the ML-DSA module is included (see [ML-DSA-44](#ml-dsa-44-rfc-9881) below).
 - Validity period checks.
 - Hostname matching using SAN DNS names and CN fallback, with one-label wildcards; IP-literal hostnames match SAN iPAddress entries only.
 - Basic Constraints (including pathLenConstraint), Key Usage, Extended Key Usage (serverAuth / clientAuth / any), and Name Constraints (dNSName, iPAddress, permitted directoryName; other forms fail closed).
@@ -14322,6 +14428,7 @@ typedef enum {
   FIO_X509_KEY_ECDSA_P256 = 2,
   FIO_X509_KEY_ECDSA_P384 = 3,
   FIO_X509_KEY_ED25519 = 4,
+  FIO_X509_KEY_MLDSA44 = 5, /* needs FIO_MLDSA */
 } fio_x509_key_algo_e;
 ```
 
@@ -14337,6 +14444,7 @@ typedef enum {
   FIO_X509_SIGNATURE_ECDSA_SHA256 = 7,
   FIO_X509_SIGNATURE_ECDSA_SHA384 = 8,
   FIO_X509_SIGNATURE_ED25519 = 9,
+  FIO_X509_SIGNATURE_MLDSA44 = 10, /* needs FIO_MLDSA */
 } fio_x509_signature_algo_e;
 ```
 
@@ -14390,7 +14498,8 @@ The parsed certificate structure uses non-owning buffer views
 - subject CN;
 - public key type and key data (`pubkey.ecdsa.point` is the SEC 1 point as
   encoded: uncompressed `04 || x || y` or compressed `02/03 || x`; it is
-  decoded and checked against the curve when a signature is verified);
+  decoded and checked against the curve when a signature is verified;
+  `pubkey.mldsa44.key` is the 1312 byte ML-DSA-44 public key);
 - signature algorithm and signature bytes;
 - TBS certificate bytes used for verification;
 - Basic Constraints (`is_ca`), Key Usage (`has_key_usage`, `key_usage`), and
@@ -14438,7 +14547,7 @@ SFUNC int fio_x509_verify_signature(const fio_x509_cert_s *cert,
                                     const fio_x509_cert_s *issuer);
 ```
 
-Verifies that `issuer` signed `cert`, using the issuer public key and the certificate signature algorithm. The algorithm must fit the key: P-256 requires ECDSA-SHA256, P-384 requires ECDSA-SHA384, Ed25519 requires Ed25519, and RSA keys require an RSA algorithm. Returns `0` when the signature is valid, `-1` otherwise.
+Verifies that `issuer` signed `cert`, using the issuer public key and the certificate signature algorithm. The algorithm must fit the key: P-256 requires ECDSA-SHA256, P-384 requires ECDSA-SHA384, Ed25519 requires Ed25519, ML-DSA-44 requires ML-DSA-44, and RSA keys require an RSA algorithm. Returns `0` when the signature is valid, `-1` otherwise.
 
 ### `fio_x509_check_validity`
 
@@ -14499,6 +14608,7 @@ Validation parses all certificates, checks validity periods, optionally matches 
 - issuers must be CAs (Basic Constraints cA; legacy self-issued v1/v2 certificates excepted) and, when Key Usage is present, assert keyCertSign;
 - pathLenConstraint, counting non-self-issued intermediates below each issuer;
 - the leaf must assert digitalSignature when Key Usage is present;
+- an ML-DSA certificate with Key Usage must assert at least one of digitalSignature, nonRepudiation, keyCertSign or cRLSign, and none of keyEncipherment, dataEncipherment, keyAgreement, encipherOnly or decipherOnly (RFC 9881 Section 5; leaf and chain CAs);
 - every chain certificate's EKU (if present) must allow the purpose;
 - Name Constraints of each issuer (and of the trust anchor) against the subject DN, all SAN entries, and the matched hostname of the leaf; self-issued intermediates are exempt;
 - no certificate may carry an unrecognized critical extension.
@@ -14615,9 +14725,25 @@ int check_cert(const uint8_t *der, size_t der_len, int64_t now) {
 }
 ```
 
+## ML-DSA-44 (RFC 9881)
+
+ML-DSA-44 support is compiled in only when the ML-DSA module is part of the build: define `FIO_MLDSA` (or a bundle that selects it, such as `FIO_CRYPTO`, `FIO_TLS13` or `FIO_IO`) before including the STL. A standalone `FIO_X509` does not pull it in.
+
+With ML-DSA support:
+
+- id-ML-DSA-44 (`2.16.840.1.101.3.4.3.17`, `FIO_X509_OID_ML_DSA_44`) keys parse as `FIO_X509_KEY_MLDSA44`. The AlgorithmIdentifier parameters must be absent (any parameters, including NULL, are a parse error) and the BIT STRING must hold exactly the 1312 byte public key.
+- id-ML-DSA-44 signature algorithms parse as `FIO_X509_SIGNATURE_MLDSA44` only with absent parameters. With any parameters (NULL or otherwise) they are unknown (and fail verification); a mismatch between the TBS and outer algorithms is a parse error. The signature BIT STRING must hold exactly 2420 bytes.
+- Verification is pure ML-DSA-44 over the TBSCertificate with an empty context string (HashML-DSA is not accepted).
+- Chain validation applies the RFC 9881 Key Usage profile listed under [Chain Validation](#chain-validation).
+- Each verification uses one of the ML-DSA module's four static scratch slots. Linking ML-DSA adds its static pool (205,376 bytes on the tested LP64 layouts).
+
+Without ML-DSA support, ML-DSA keys parse as `FIO_X509_KEY_UNKNOWN` and ML-DSA signature algorithms as `FIO_X509_SIGNATURE_UNKNOWN`. Such certificates still parse and ML-DSA signatures never verify. A chain whose signatures all use other algorithms still validates when the leaf key is ML-DSA; the key itself is unusable, as with any unknown key algorithm, and the Key Usage profile is not applied to it.
+
+Not supported: ML-DSA-65, ML-DSA-87, HashML-DSA, and ML-DSA certificate generation. Trust-store anchors outside the presented chain are not checked against the Key Usage profile (anchor Key Usage is not checked in general).
+
 ## Practical Notes
 
-- Define the crypto modules you need before including the STL: RSA, P-256, P-384, Ed25519, SHA-2, and ASN.1 may all matter depending on certificate algorithms.
+- Define the crypto modules you need before including the STL: RSA, P-256, P-384, Ed25519, ML-DSA, SHA-2, and ASN.1 may all matter depending on certificate algorithms.
 - `trust_store == NULL` skips root trust checking in `fio_x509_verify_chain`; useful for structural tests, not for real trust decisions.
 - Hostname checks cover DNS names and IP literals. This is still not a full replacement for platform certificate validation (no revocation, policy, or AIA processing).
 - Parsed strings and DNs are raw certificate data. Normalize policy elsewhere if your application needs browser-grade PKI behavior.
@@ -14649,7 +14775,7 @@ This module extracts PEM blocks, decodes certificates, and parses private keys u
 - `RSA PRIVATE KEY` (legacy PKCS#1)
 - `EC PRIVATE KEY` (legacy SEC1)
 
-Private-key parsing supports RSA, P-256, P-384, and Ed25519 where the required crypto modules are available.
+Private-key parsing supports RSA, P-256, P-384, and Ed25519 where the required crypto modules are available, and ML-DSA-44 (PKCS#8 only) when the `FIO_MLDSA` module is included.
 
 ## Types
 
@@ -14662,6 +14788,7 @@ typedef enum {
   FIO_PEM_KEY_ECDSA_P256 = 2,
   FIO_PEM_KEY_ED25519 = 3,
   FIO_PEM_KEY_ECDSA_P384 = 4,
+  FIO_PEM_KEY_MLDSA44 = 5, /* needs FIO_MLDSA */
 } fio_pem_key_type_e;
 ```
 
@@ -14690,6 +14817,7 @@ Parsed private-key material. The active union member depends on `type`:
 - P-256 (`ecdsa_p256`): 32-byte private scalar, optional embedded public key: `has_public_key` is set and the first `public_key_len` bytes of `public_key` hold it, either uncompressed (65 bytes, `0x04 || x || y`) or compressed (33 bytes, `0x02/0x03 || x`).
 - P-384 (`ecdsa_p384`): 48-byte private scalar, optional embedded public key in the first `public_key_len` bytes of `public_key`, uncompressed (97 bytes) or compressed (49 bytes).
 - Ed25519: 32-byte seed, optional 32-byte public key.
+- ML-DSA-44 (`mldsa44`): the 2560-byte expanded secret key `sk`, the 1312-byte public key `pk` (always derived and checked) and, when `has_seed` is set, the 32-byte `seed`. The member exists in every build and is no larger than the RSA member, so the structure's size and layout don't depend on `FIO_MLDSA`.
 
 Call `fio_pem_private_key_clear` when done.
 
@@ -14745,13 +14873,28 @@ Supported forms:
 
 | PEM label | Format | Supported keys |
 | --- | --- | --- |
-| `PRIVATE KEY` | PKCS#8 | RSA, P-256, P-384, Ed25519 |
+| `PRIVATE KEY` | PKCS#8 | RSA, P-256, P-384, Ed25519, ML-DSA-44 (with `FIO_MLDSA`) |
 | `RSA PRIVATE KEY` | PKCS#1 | RSA |
 | `EC PRIVATE KEY` | SEC1 | P-256, P-384 |
 
 Returns `0` on success, `-1` on unsupported format, missing dependency, encrypted key, or malformed input.
 
 Key structures are parsed strictly: exact DER tags, every SEQUENCE must be consumed exactly, unknown or extra fields are rejected, versions are checked (PKCS#8 v1/v2, PKCS#1 two-prime v0 with all CRT fields, SEC1 v1), INTEGERs must be positive and minimally encoded, EC scalars must be exactly the curve's length (32 bytes for P-256, 48 for P-384), and embedded EC public keys must be an uncompressed (65 or 97 bytes) or compressed (33 or 49 bytes) SEC 1 point with no unused bits (the point itself is not validated here; the TLS backend compares it with the public key derived from the scalar). The EC curve is the SEC1 `parameters` namedCurve (secp256r1 or secp384r1); under PKCS#8 it is the AlgorithmIdentifier's namedCurve, which an inner `parameters` field must match; a legacy SEC1 key without `parameters` is identified by its scalar length. The temporary decoded DER is wiped before it is freed. Ed25519 public keys are never imported (`has_public_key` is always 0); derive them from the seed.
+
+#### ML-DSA-44 keys (RFC 9881)
+
+With the `FIO_MLDSA` module, a PKCS#8 key with the id-ML-DSA-44 OID (`2.16.840.1.101.3.4.3.17`) loads as `FIO_PEM_KEY_MLDSA44`. Without the module it is an unknown algorithm (`-1`).
+
+- The AlgorithmIdentifier parameters must be absent; a NULL is rejected too.
+- The privateKey OCTET STRING must hold exactly one CHOICE, with minimal DER lengths and nothing after it:
+  - `seed`: `[0]` IMPLICIT, 32 bytes. The key pair is derived (FIPS 204 KeyGen_internal).
+  - `expandedKey`: OCTET STRING, 2560 bytes. The public key is derived by `fio_mldsa44_public_key`, which rejects s1 / s2 coefficients out of range and inconsistent t0 or tr. K can't be checked from an expanded key, so an expandedKey with a replaced K still loads.
+  - `both`: SEQUENCE of a 32-byte seed and a 2560-byte expandedKey. The key pair is derived from the seed, and the derived expanded key must equal the stored one byte for byte.
+- An optional v2 `publicKey` (`[1]`, PKCS#8 version 1 only) must be exactly the derived 1312-byte public key, with no unused bits and a minimal length.
+- Loading uses one of the ML-DSA module's four static scratch slots.
+- A non-NULL key structure is zeroed before the input is checked, so it is zero after any failure (including a `NULL` or empty `pem_data`) and holds no stale fields from a previously loaded key; the decoded DER is wiped before it is freed.
+
+ML-DSA-44 keys are not usable by the native TLS backend yet: its credential loader rejects them as an unsupported key type.
 
 ### `fio_pem_get_certificate_der`
 
@@ -15617,6 +15760,7 @@ Common dependencies:
 - `FIO_CHACHA` for ChaCha20-Poly1305.
 - `FIO_ED25519` for X25519 and Ed25519.
 - `FIO_P256`, `FIO_P384`, `FIO_RSA`, `FIO_X509`, `FIO_PEM` as certificate/key support requires.
+- `FIO_MLDSA` (with `FIO_X509`) for ML-DSA-44 credentials; `FIO_TLS13` includes it.
 
 ## Constants
 
@@ -15718,7 +15862,7 @@ Record encryption appends the inner content type before AEAD protection. Decrypt
 | `fio_tls13_client_is_connected` | Test for connected state. |
 | `fio_tls13_client_is_error` | Test for error state. |
 | `fio_tls13_client_alpn_set` | Configure ALPN protocols. |
-| `fio_tls13_client_set_cert` | Configure the client certificate (leaf only) and private key (Ed25519, P-256, P-384 or RSA). |
+| `fio_tls13_client_set_cert` | Configure the client certificate (leaf only) and private key (Ed25519, P-256, P-384, RSA or, with `FIO_MLDSA`, ML-DSA-44). |
 | `fio_tls13_client_set_cert_chain` | Configure a client certificate chain (leaf first, then intermediates) and private key; the whole chain is sent. |
 | `fio_tls13_client_set_public_key` | Optional; stores a P-256 public key (signing needs only the private key). |
 | `fio_tls13_client_cert_requested` | Report whether the server requested a client certificate. |
@@ -15730,7 +15874,7 @@ Record encryption appends the inner content type before AEAD protection. Decrypt
 | `fio_tls13_server_init` | Initialize server state. |
 | `fio_tls13_server_destroy` | Clear server state. |
 | `fio_tls13_server_set_cert_chain` | Configure the server certificate chain. |
-| `fio_tls13_server_set_private_key` | Configure the private key (Ed25519, P-256, P-384 or RSA). |
+| `fio_tls13_server_set_private_key` | Configure the private key (Ed25519, P-256, P-384, RSA or, with `FIO_MLDSA`, ML-DSA-44: the 2560 byte expanded secret key, `FIO_TLS13_SIGNATURE_MLDSA44`). |
 | `fio_tls13_server_on_hello` | Set a callback that selects the credentials once the ClientHello is parsed (receives the SNI host name, may call the two setters above; non-zero aborts with `handshake_failure`). SNI host names over 255 bytes or with a NUL byte always abort with `unrecognized_name`. |
 | `fio_tls13_server_process` | Process incoming handshake/record bytes and optionally emit output. |
 | `fio_tls13_server_encrypt` | Encrypt application data; a pending KeyUpdate response is emitted first. |
@@ -15780,10 +15924,12 @@ void client_start(uint8_t *out, size_t cap) {
 - Handshake messages may span records or share one record. Partial messages are buffered up to `FIO_TLS13_MAX_HANDSHAKE_MSG` (default 64 KiB per message). Data after a message that precedes a key change (ServerHello, HRR, ClientHello, Finished) is rejected (`unexpected_message`).
 - Post-handshake records are processed message by message. Each message must be complete within its record, and KeyUpdate (exactly 1 byte) must end the record. NewSessionTicket is ignored. Any other message type fails the connection.
 - Certificate lists must be well formed to their last byte (`decode_error`). At most 10 certificates are kept; longer chains are still validated.
-- The client offers, and the server's CertificateRequest lists, the same signature schemes: Ed25519, ECDSA P-256/P-384, RSA-PSS SHA-256/384, plus RSA PKCS#1 v1.5 for certificate signatures only.
-- Both endpoints sign CertificateVerify the same way, with the scheme chosen per handshake from the peer's `signature_algorithms`: Ed25519 and EC keys have one scheme each (P-256 `0x0403`, P-384 `0x0503`), RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384, the configured hash preferred. A server whose key matches none of the client's schemes fails the handshake (`handshake_failure`); a client in that position answers a CertificateRequest with an empty Certificate and no CertificateVerify (RFC 8446 4.4.2.3), leaving the decision to the server.
+- The client offers, and the server's CertificateRequest lists, the same signature schemes: Ed25519, ECDSA P-256/P-384, RSA-PSS SHA-256/384, ML-DSA-44 (`mldsa44`, `0x0904`, only with `FIO_MLDSA`), plus RSA PKCS#1 v1.5 for certificate signatures only. No `signature_algorithms_cert` is sent, so this list also names the certificate signatures accepted (RFC 8446 4.2.3); a peer's `signature_algorithms_cert` is parsed but not used.
+- `mldsa44` follows draft-ietf-tls-mldsa-06 (IANA-registered `0x0904`, Recommended: N; not yet an RFC): CertificateVerify is a pure ML-DSA-44 signature (FIPS 204, empty context) over the RFC 8446 4.4.3 content, exactly 2420 bytes, and requires an ML-DSA-44 leaf key. ML-DSA-65 / ML-DSA-87 (`0x0905` / `0x0906`) are not implemented. ML-DSA uses the module's static pool of four scratch slots (per translation unit, shared by every ML-DSA operation in it). Without `FIO_MLDSA`, `FIO_TLS13_SIGNATURE_MLDSA44` still exists but is never offered, selected, signed or verified.
+- A CertificateVerify must end with its signature (RFC 8446 4.4.3): missing or trailing bytes fail with `decode_error`, in both roles and in `fio_tls13_parse_certificate_verify`.
+- Both endpoints sign CertificateVerify the same way, with the scheme chosen per handshake from the peer's `signature_algorithms`: Ed25519, EC and ML-DSA-44 keys have one scheme each (P-256 `0x0403`, P-384 `0x0503`, ML-DSA-44 `0x0904`), RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384, the configured hash preferred. A server whose key matches none of the client's schemes fails the handshake (`handshake_failure`); a client in that position answers a CertificateRequest with an empty Certificate and no CertificateVerify (RFC 8446 4.4.2.3), leaving the decision to the server.
 - Peer `signature_algorithms` lists (ClientHello, CertificateRequest) keep the first 16 schemes this implementation knows, so long lists of unknown schemes (e.g., post-quantum ones) can't crowd out supported ones.
-- A client sends its whole configured chain. Handshake flights (the server's EncryptedExtensions ... Finished and the client's Certificate ... Finished) are sized from the certificate chain and split into records of at most 16 KiB of plaintext, so chains larger than one record work in both directions. The buffer passed as `out_capacity` must fit the flight: `fio_tls13_flight_size(chain, count)` returns a sufficient size. Small flights (up to 8 KiB) are built on the stack; longer ones allocate and are wiped before being freed. The IO layer (405) reserves this space itself.
+- A client sends its whole configured chain. Handshake flights (the server's EncryptedExtensions ... Finished and the client's Certificate ... Finished) are sized from the certificate chain and split into records of at most 16 KiB of plaintext, so chains larger than one record work in both directions. The buffer passed as `out_capacity` must fit the flight: `fio_tls13_flight_size(chain, count)` returns a sufficient size; with `FIO_MLDSA` it reserves room for a 2420 byte ML-DSA-44 signature (about 1.9 KiB more than without). Small flights (up to 8 KiB) are built on the stack; longer ones allocate and are wiped before being freed. The IO layer (405) reserves this space itself.
 - Missing trust store or X.509 support is logged once as a warning (later at debug level), not once per connection.
 - Keep traffic secrets and record keys out of logs. They are not collectibles.
 
@@ -18142,7 +18288,7 @@ See [./400 io-overview.md](./400 io-overview.md) for the full IO / IPC /
 PubSub / HTTP stack. TLS backends are covered by
 [./405 openssl.md](./405 openssl.md) and [./405 tls13.md](./405 tls13.md).
 Socket helpers are documented in [./004 sock.md](./004 sock.md), timers and
-queues in [./102 queue.md](./102 queue.md), and lifecycle callbacks in
+queues in [./011 queue.md](./011 queue.md), and lifecycle callbacks in
 [./004 state callbacks.md](./004 state callbacks.md).
 
 ---
@@ -18195,8 +18341,10 @@ stop. `fio_io_add_workers` and `fio_io_restart` are cluster/process helpers;
 `fio_io_restart_on_signal` binds hot restart to a signal.
 
 SIGINT/SIGTERM handlers only publish an atomic stop request; the reactor logs
-and starts graceful shutdown on its next review. A second stop signal exits
-the receiving process immediately without cleanup. Required signal-monitor
+and starts graceful shutdown on its next review. Stop signals arriving within
+100ms of the first are treated as the same request (e.g., on CTRL+C a worker
+receives both the terminal's SIGINT and the root process's SIGTERM). A later
+stop signal exits the receiving process immediately without cleanup. Required signal-monitor
 registration failure is fatal rather than starting without stop protection.
 SIGPIPE suppression is process-lifetime, shared with OpenSSL, and remains
 active after reactor shutdown.
@@ -19774,7 +19922,9 @@ A module-level constructor (`FIO_CONSTRUCTOR`) runs automatically before
 `405 openssl.h` not included). It calls:
 
 ```c
-fio_io_tls_default_functions(&FIO___TLS13_IO_FUNCS);
+static fio_io_functions_s funcs;
+funcs = fio_tls13_io_functions();
+fio_io_tls_default_functions(&funcs);
 ```
 
 This makes every subsequent `fio_io_listen` / `fio_io_connect` call with a
@@ -19883,9 +20033,10 @@ types are supported (SEC1 / PKCS#1 or unencrypted PKCS#8 PEM):
 | ECDSA P-384 | `FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384` | 192-bit security; slower than P-256 |
 | Ed25519 | `FIO_TLS13_SIGNATURE_ED25519` | Fastest signatures |
 | RSA (any size) | `FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256` | Requires `H___FIO_RSA___H`; signs RSA-PSS SHA-256 or SHA-384 |
+| ML-DSA-44 | `FIO_TLS13_SIGNATURE_MLDSA44` | Requires `H___FIO_MLDSA___H`; signs `mldsa44` (draft-ietf-tls-mldsa-06, not yet an RFC); 2420 byte signatures |
 
 The `CertificateVerify` signature scheme is chosen per handshake from the
-peer's `signature_algorithms`: an EC or Ed25519 key has exactly one scheme
+peer's `signature_algorithms`: an EC, Ed25519 or ML-DSA-44 key has exactly one scheme
 (P-384 always signs `ecdsa_secp384r1_sha384`), an RSA key signs RSA-PSS (rsae)
 with SHA-256 or, if the peer only accepts that, SHA-384. A peer accepting none
 fails the handshake (server) or receives an empty client certificate (client).
@@ -19911,7 +20062,18 @@ connection attached without a context is closed at once. Load errors include:
   P-384 points may be uncompressed or compressed (SEC 1), in the certificate
   and in the key file. A key / leaf type mismatch (including a P-256 key with
   a P-384 certificate, or the reverse) or an unparsable leaf also fail.
-  Checked once per context build; self-signed certificates are unaffected.
+  Checked once per context build; self-signed certificates are unaffected;
+- an ML-DSA-44 key (RFC 9881) that doesn't match its leaf: the key loads
+  from all three PKCS#8 forms, and the public key the PEM parser derives must
+  equal the leaf's 1312 byte key (an expanded-only key's `K` can't be
+  checked).
+
+ML-DSA-44 credentials (default or SNI, server or client) are supported
+natively: the handshake signs and verifies `mldsa44` CertificateVerify
+messages. The OpenSSL backend loaded such credentials, and completed
+handshakes with the native backend, in the tested configurations (OpenSSL
+3.5.7 and 3.6.1, default provider); it needs an OpenSSL provider with ML-DSA
+support.
 
 PEM blocks of any size are supported (large blocks are decoded through a heap
 buffer). Key file contents, and certificate files that may hold a combined
@@ -20017,7 +20179,7 @@ the subject CN/DN, issuer, SAN entries, public key, validity, and a SHA-256
 fingerprint for pinning, plus a `verified` flag for authorization decisions.
 
 The system CA bundle is loaded **once** into a process-wide singleton
-(`fio___tls13_sys_trust`) and shared read-only across all connections —
+and shared read-only across all connections —
 loading ~128 certs per outgoing connection is avoided. It is freed at process
 exit via a `FIO_CALL_AT_EXIT` callback.
 
@@ -20044,7 +20206,7 @@ toolchains may need an explicit `Crypt32` link flag.
 ```
 fio_io_listen / fio_io_connect
     │
-    └─► build_context (fio_io_tls_s → fio___tls13_context_s, once per listener)
+    └─► build_context (fio_io_tls_s → internal context, once per listener)
             │
             └─► per-connection start
                     │
@@ -20056,7 +20218,7 @@ fio_io_listen / fio_io_connect
                     ├─ flush  (drains handshake + enc_buf to socket)
                     │
                     ├─ finish  (queues close_notify after pending output, best-effort)
-                    └─ cleanup (frees fio___tls13_connection_s)
+                    └─ cleanup (frees the internal connection state)
 ```
 
 **Internal buffers per connection** (flexible array member, single allocation):
@@ -21458,8 +21620,6 @@ support in [DEFLATE / Gzip](./162 deflate.md).
 - **The HTTP handle API**: request / response fields, headers, cookies, body
   storage, writing, static-file responses, logging, MIME lookup, and
   controller hooks.
-
-Names prefixed with `fio___` are private and not part of the API.
 
 ---
 

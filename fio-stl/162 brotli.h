@@ -2819,7 +2819,7 @@ typedef struct {
 static fio___brotli_dict_entry_s
     fio___brotli_dict_ht[FIO___BROTLI_DICT_HASH_SIZE * 2];
 static int fio___brotli_dict_ht_ready = 0;
-static fio_lock_i fio___brotli_dict_ht_lock = FIO_LOCK_INIT;
+static fio_lock_line_s fio___brotli_dict_ht_lock = {FIO_LOCK_INIT};
 
 FIO_IFUNC uint32_t fio___brotli_dict_hash4(const uint8_t *p) {
   uint32_t h = fio_buf2u32_le(p);
@@ -2833,9 +2833,9 @@ FIO_SFUNC void fio___brotli_dict_ht_build(void) {
   fio_atomic_load(ready, &fio___brotli_dict_ht_ready);
   if (ready)
     return;
-  fio_lock(&fio___brotli_dict_ht_lock);
+  fio_lock(&fio___brotli_dict_ht_lock.lock);
   if (fio___brotli_dict_ht_ready) {
-    fio_unlock(&fio___brotli_dict_ht_lock);
+    fio_unlock(&fio___brotli_dict_ht_lock.lock);
     return;
   }
   FIO_MEMSET(fio___brotli_dict_ht, 0, sizeof(fio___brotli_dict_ht));
@@ -2863,7 +2863,7 @@ FIO_SFUNC void fio___brotli_dict_ht_build(void) {
     }
   }
   fio_atomic_or(&fio___brotli_dict_ht_ready, 1);
-  fio_unlock(&fio___brotli_dict_ht_lock);
+  fio_unlock(&fio___brotli_dict_ht_lock.lock);
 }
 
 /**

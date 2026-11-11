@@ -30,9 +30,6 @@ Nearby context: [IO and HTTP overview](./400 io-overview.md), the neighboring
 - WebSocket close code, event type, opcode, RSV, parser state, flag, and error
   constants.
 
-The implementation also defines helpers named with `fio___websocket...`; those
-are private implementation details.
-
 ---
 
 ## Parser State

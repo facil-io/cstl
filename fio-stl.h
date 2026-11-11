@@ -73,7 +73,7 @@ supports macros that will help detect and validate it's version.
 /** MINOR version: Deprecation, or significant features added. May break ABI. */
 #define FIO_VERSION_MINOR 8
 /** PATCH version: Bug fixes, minor features may be added. */
-#define FIO_VERSION_PATCH 5
+#define FIO_VERSION_PATCH 6
 /** Build version: optional build info (string), i.e. "beta.02" */
 /* #define FIO_VERSION_BUILD */
 
@@ -131,6 +131,26 @@ Settings - Behavioral defaults
 #ifndef FIO_MAP_WARNING_BITSIZE
 /** iMap and Map allocation size warning (log2), 24 == 16Mb. */
 #define FIO_MAP_WARNING_BITSIZE ((size_t)24)
+#endif
+
+/** Round number of bytes up to a page sized block. */
+#define FIO_MEM_BYTES2PAGES(size)                                              \
+  ((size > (SIZE_MAX - ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)))                  \
+       ? size                                                                  \
+       : (((size_t)(size) + ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)) &            \
+          ((~(size_t)0) << FIO_MEM_PAGE_SIZE_LOG)))
+
+#ifndef FIO_CACHE_LINE_SIZE
+#if defined(__GCC_DESTRUCTIVE_SIZE)
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE __GCC_DESTRUCTIVE_SIZE
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__powerpc64__)
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE 128
+#else
+/** Number of bytes per CPU Cache Line on this machine (most likely). */
+#define FIO_CACHE_LINE_SIZE 64
+#endif
 #endif
 
 /* *****************************************************************************
@@ -607,6 +627,8 @@ Function Attributes
   /** Returns current value of property within the struct / union. */          \
   static F_type FIO_NAME(namespace, field_name)(T_type * o) {                  \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `get`!"); \
+    if (!o)                                                                    \
+      return (F_type){0};                                                      \
     return o->field_name;                                                      \
   }
 
@@ -622,20 +644,23 @@ Function Attributes
   static F_type FIO_NAME(FIO_NAME(namespace, F_name), set)(T_type * o,         \
                                                            F_type new_value) { \
     FIO_ASSERT_DEBUG(o, "NULL " FIO_MACRO2STR(namespace) " pointer @ `set`!"); \
+    if (!o)                                                                    \
+      return (F_type){0};                                                      \
     F_type old_value = o->F_name;                                              \
     o->F_name = new_value;                                                     \
     on_set(o);                                                                 \
     return old_value;                                                          \
   }
-/** Defines `get/set` functions for a field within a struct / union. */
-#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set) \
-  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)                  \
-  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
 
 /** Declares (names) `get/set` functions for a field within a struct / union. */
 #define FIO_DEF_GETSET_FUNC_DEC(static, namespace, T_type, F_type, F_name)     \
   FIO_DEF_GET_FUNC_DEC(static, namespace, T_type, F_type, F_name)              \
   FIO_DEF_SET_FUNC_DEC(static, namespace, T_type, F_type, F_name)
+
+/** Defines `get/set` functions for a field within a struct / union. */
+#define FIO_DEF_GETSET_FUNC(static, namespace, T_type, F_type, F_name, on_set) \
+  FIO_DEF_GET_FUNC(static, namespace, T_type, F_type, F_name)                  \
+  FIO_DEF_SET_FUNC(static, namespace, T_type, F_type, F_name, on_set)
 
 #endif
 
@@ -758,6 +783,12 @@ Macro Stringifier
 #define FIO_MACRO2STR(macro) FIO___MACRO2STR_STEP2(macro)
 #endif
 
+#ifndef FIO_MACRO_CAT
+#define FIO___MACRO_CAT_STEP2(a, b) a##b
+/** Concatenates two macros. */
+#define FIO_MACRO_CAT(a, b) FIO___MACRO_CAT_STEP2(a, b)
+#endif
+
 /* *****************************************************************************
 Naming Macros
 ***************************************************************************** */
@@ -814,6 +845,7 @@ Pointer Math
 #define FIO_PTR_FIELD_OFFSET(T_type, field)                                    \
   ((uintptr_t)((&((T_type *)0xFF00)->field)) - 0xFF00)
 #endif
+
 /* *****************************************************************************
 Sleep / Thread Scheduling Macros
 ***************************************************************************** */
@@ -881,11 +913,14 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /* C11 Atomics are defined? */
 #if defined(__ATOMIC_RELAXED)
-/** An atomic load operation, returns value in pointer. */
+/** An atomic (acquire) load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj)                                           \
   do {                                                                         \
-    dest = __atomic_load_n((p_obj), __ATOMIC_SEQ_CST);                         \
+    dest = __atomic_load_n((p_obj), __ATOMIC_ACQUIRE);                         \
   } while (0)
+/** An atomic (release) store operation, no return value. */
+#define fio_atomic_store(p_obj, value)                                         \
+  __atomic_store_n((p_obj), (value), __ATOMIC_RELEASE)
 
 // clang-format off
 
@@ -917,11 +952,39 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /* Select the correct compiler builtin method. */
 #elif __has_builtin(__sync_add_and_fetch) || (__GNUC__ > 3) /* Atomic Implementation Selector */
-/** An atomic load operation, returns value in pointer. */
+/* Acquire barrier after a volatile load (orders later loads / stores).
+ * Release barrier before a volatile store (orders earlier loads / stores). */
+#if defined(__x86_64__) || defined(__i386__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() FIO_COMPILER_GUARD /* TSO */
+#define FIO___ATOMIC_RELEASE_BARRIER() FIO_COMPILER_GUARD /* TSO */
+#elif defined(__aarch64__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("dmb ishld" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#elif defined(__arm__) && defined(__ARM_ARCH) && (__ARM_ARCH >= 7)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("dmb ish" ::: "memory")
+#elif defined(__powerpc__) || defined(__powerpc64__) || defined(__ppc__)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("lwsync" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("lwsync" ::: "memory")
+#elif defined(__riscv)
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __asm__ volatile("fence r,rw" ::: "memory")
+#define FIO___ATOMIC_RELEASE_BARRIER() __asm__ volatile("fence rw,w" ::: "memory")
+#else /* unknown architecture: full barrier */
+#define FIO___ATOMIC_ACQUIRE_BARRIER() __sync_synchronize()
+#define FIO___ATOMIC_RELEASE_BARRIER() __sync_synchronize()
+#endif
+/** An atomic (acquire) load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj)                                           \
   do {                                                                         \
-    dest = *(p_obj);                                                           \
-  } while (!__sync_bool_compare_and_swap((p_obj), dest, dest))
+    dest = *(volatile __typeof__(*(p_obj)) *)(p_obj);                          \
+    FIO___ATOMIC_ACQUIRE_BARRIER();                                            \
+  } while (0)
+/** An atomic (release) store operation, no return value. */
+#define fio_atomic_store(p_obj, value)                                         \
+  do {                                                                         \
+    FIO___ATOMIC_RELEASE_BARRIER();                                            \
+    *(volatile __typeof__(*(p_obj)) *)(p_obj) = (value);                       \
+  } while (0)
 
 
 /** An atomic compare and exchange operation, returns true if an exchange occurred. On failure, `p_expected` is overwritten with the value found at `p_obj`, matching the C11 atomics contract. */
@@ -995,6 +1058,12 @@ Copyright and License: see header file (000 copyright.h) or top of file
 
 /** An atomic load operation, returns value in pointer. */
 #define fio_atomic_load(dest, p_obj) (dest = *(p_obj))
+/** An atomic store operation (compiler guard + write; x64 is TSO). */
+#define fio_atomic_store(p_obj, value)                                         \
+  do {                                                                         \
+    _ReadWriteBarrier();                                                       \
+    *(p_obj) = (value);                                                        \
+  } while (0)
 
 /* _InterlockedCompareExchange* only returns the prior value; these wrappers
  * also write it back into `*p_expected` on failure, matching the C11
@@ -1097,107 +1166,65 @@ FIO_IFUNC int fio___atomic_cmpxchg64(int64_t volatile *p_obj,
 Spin-Locks
 ***************************************************************************** */
 
-/** Initialization value for a spin lock. */
+/** Initialization value for a spin lock (`fio_lock_i`). */
 #define FIO_LOCK_INIT 0
-/** A numbered sub-lock index, must be less than 8. Zero == the master lock. */
-#define FIO_LOCK_SUBLOCK(sub) ((uint8_t)(1U) << ((sub)&7))
+
 /** A spin lock type, must be initialized to `FIO_LOCK_INIT` before use. */
-typedef volatile unsigned char fio_lock_i;
+typedef volatile size_t fio_lock_i;
+
+/**
+ * A spin lock (`.lock`) that fills a whole, aligned, cache line.
+ *
+ * Use for global / static locks, so threads waiting for the lock don't steal
+ * the cache line of nearby data. Initialize with `{FIO_LOCK_INIT}` (or leave
+ * static storage zeroed) and pass `&x.lock` to the lock functions.
+ *
+ * Only use where the alignment is honored (static storage), embed a plain
+ * `fio_lock_i` in heap allocated structures.
+ */
+typedef struct {
+  FIO_ALIGN(FIO_CACHE_LINE_SIZE) fio_lock_i lock;
+  uint8_t pad___[FIO_CACHE_LINE_SIZE - sizeof(fio_lock_i)];
+} fio_lock_line_s;
 
 #ifndef FIO___LOCK_RESCHDULE_EVERY_LOG
-#define FIO___LOCK_RESCHDULE_EVERY_LOG 8
+/** A spinning `fio_lock` reschedules once every 2^LOG failed attempts. */
+#define FIO___LOCK_RESCHDULE_EVERY_LOG 4
 #endif
-/**
- * Tries to lock a group of sublocks.
- *
- * Combine a number of sublocks using OR (`|`) and the FIO_LOCK_SUBLOCK(i)
- * macro. i.e.:
- *
- *```c
- * if(!fio_trylock_group(&lock,
- *                       FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2))) {
- *    // act in lock
- * }
- * fio_unlock_group(&lock, FIO_LOCK_SUBLOCK(1) | FIO_LOCK_SUBLOCK(2)));
- * ```
- *
- * Returns 0 on success and non-zero on failure.
- */
-FIO_IFUNC uint8_t fio_trylock_group(fio_lock_i *lock, uint8_t group) {
-  if (!group)
-    group = 1;
-  FIO_COMPILER_GUARD;
-  uint8_t state = fio_atomic_or(lock, group);
-  if (!(state & group))
-    return 0;
-  /* store the acquired locks in `state`. */
-  state = (uint8_t)(~((~state) & group));
-  /* release the locks we acquired */
-  fio_atomic_and(lock, state);
-  return 1;
+
+/** Returns 1 if the lock is locked, 0 otherwise. */
+FIO_IFUNC bool FIO_NAME_BL(fio, locked)(fio_lock_i *lock) {
+  return lock && *lock;
 }
 
-/**
- * Busy waits for a group lock to become available - not recommended.
- *
- * See `fio_trylock_group` for details.
- */
-FIO_IFUNC void fio_lock_group(fio_lock_i *lock, uint8_t group) {
+/** Tries to lock a spinlock. Returns 0 on success and 1 on failure. */
+FIO_IFUNC FIO___TSAN_AVOID bool fio_trylock(fio_lock_i *lock) {
+  if (!lock)
+    return 0;
+  FIO_COMPILER_GUARD;
+  if (*lock) /* probe (read only) before writing */
+    return 1;
+  return fio_atomic_or(lock, 1) != 0;
+}
+
+/** Busy waits for the lock to become available - avoid long waits. */
+FIO_IFUNC void fio_lock(fio_lock_i *lock) {
   size_t i = 0;
-  while (fio_trylock_group(lock, group)) {
-    if ((i++ & (1U << FIO___LOCK_RESCHDULE_EVERY_LOG))) {
-      i = 0;
-      FIO_THREAD_RESCHEDULE();
-    }
+  if (!lock)
+    return;
+  while (fio_trylock(lock)) {
+    if (!(++i & ((1U << FIO___LOCK_RESCHDULE_EVERY_LOG) - 1)))
+      FIO_THREAD_RESCHEDULE(); /* the holder may be preempted - let it run */
+    else
+      FIO_THREAD_YIELD();
   }
 }
 
-/** Unlocks a sublock group, no matter which thread owns which sublock. */
-FIO_IFUNC void fio_unlock_group(fio_lock_i *lock, uint8_t group) {
-  if (!group)
-    group = 1;
-  fio_atomic_and(lock, (uint8_t)(~group));
-}
-
-/** Tries to lock all sublocks. Returns 0 on success and 1 on failure. */
-FIO_IFUNC uint8_t fio_trylock_full(fio_lock_i *lock) {
-  return fio_trylock_group(lock, (uint8_t)(~0));
-}
-
-/** Busy waits for all sub lock to become available - not recommended. */
-FIO_IFUNC void fio_lock_full(fio_lock_i *lock) {
-  fio_lock_group(lock, (uint8_t)(~0));
-}
-
-/** Unlocks all sub locks, no matter which thread owns the lock. */
-FIO_IFUNC void fio_unlock_full(fio_lock_i *lock) { fio_atomic_and(lock, 0); }
-
-/**
- * Tries to acquire the default lock (sublock 0).
- *
- * Returns 0 on success and 1 on failure.
- */
-FIO_IFUNC uint8_t fio_trylock(fio_lock_i *lock) {
-  return fio_trylock_group(lock, (uint8_t)1);
-}
-
-/** Busy waits for the default lock to become available - not recommended. */
-FIO_IFUNC void fio_lock(fio_lock_i *lock) { fio_lock_group(lock, (uint8_t)1); }
-
-/** Unlocks the default lock, no matter which thread owns the lock. */
-FIO_IFUNC void fio_unlock(fio_lock_i *lock) {
-  fio_unlock_group(lock, (uint8_t)1);
-}
-
-/** Returns 1 if the lock is locked, 0 otherwise. */
-FIO_IFUNC uint8_t FIO_NAME_BL(fio, locked)(fio_lock_i *lock) {
-  return ((*lock) & 1);
-}
-
-/** Returns 1 if the lock is locked, 0 otherwise. */
-FIO_IFUNC uint8_t FIO_NAME_BL(fio, group_locked)(fio_lock_i *lock,
-                                                 uint8_t group) {
-  return !!((*lock) & group);
+/** Unlocks a spinlock. Returns non-zero if lock wasn't locked. */
+FIO_IFUNC bool fio_unlock(fio_lock_i *lock) {
+  if (!lock)
+    return 0;
+  return fio_atomic_and(lock, 0) == 0;
 }
 
 /* *****************************************************************************
@@ -1312,28 +1339,7 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     return (size_t)((max_concurrent_allocations) * (units_per_allocation));    \
   }
 
-/**
- * FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation,
- *                           max_concurrent_allocations)
- *
- * A contention-safe variant of FIO_STATIC_ALLOC_DEF for short-lived scratch
- * slots with an explicit checkout lifecycle. Unlike the round-robin variant
- * (which silently reuses slots past `max_concurrent_allocations`), this
- * allocator returns NULL when every slot is busy, letting callers fall back
- * gracefully instead of corrupting an in-flight user of the slot.
- *
- * The busy map (a bitmap, one bit per slot) is kept apart from the slot
- * buffer: slots hold only `type_T` data (naturally aligned, cache-line aligned
- * where FIO_ALIGN is supported). Checkout scans the map a word at a time
- * (one read per `sizeof(size_t) * 8` slots) from slot 0, so busy pools scan
- * cheaply and lightly loaded pools keep reusing the same cache-warm slots.
- *
- * Generated API:
- *   type_T *name##_try(void);      - checkout a slot, or NULL if all busy.
- *   void    name##_free(type_T *); - release a slot returned by name##_try
- *                                    (NULL / foreign pointers are ignored).
- *   size_t  name##_size(void);     - logical arena capacity in type_T units.
- */
+/* safe static memory pool allocation helper macros */
 #define FIO___SAFE_ALLOC_MAP_BITS (sizeof(size_t) * 8)
 #define FIO___SAFE_ALLOC_MAP_LEN(n)                                            \
   (((n) + FIO___SAFE_ALLOC_MAP_BITS - 1) / FIO___SAFE_ALLOC_MAP_BITS)
@@ -1346,6 +1352,18 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     !((n) % FIO___SAFE_ALLOC_MAP_BITS))                                        \
        ? ~(size_t)0                                                            \
        : (FIO___SAFE_ALLOC_MAP_BIT(n) - 1))
+/**
+ * FIO_STATIC_SAFE_ALLOC_DEF(name, type_T, units_per_allocation,
+ *                           max_concurrent_allocations)
+ *
+ * Defines a static pool of `max_concurrent_allocations` scratch slots, each
+ * holding `units_per_allocation` elements of `type_T`. Thread-safe.
+ *
+ * Generates three `static` functions:
+ *   type_T *name##_try(void);      - checks out a slot; NULL if all are in use.
+ *   void    name##_free(type_T *); - returns a slot from name##_try.
+ *   size_t  name##_size(void);     - pool capacity in `type_T` units.
+ */
 #define FIO_STATIC_SAFE_ALLOC_DEF(name,                                        \
                                   type_T,                                      \
                                   units_per_allocation,                        \
@@ -1362,7 +1380,7 @@ must be returned. The memory remains valid until its round-robin slot is reused.
         map_[FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations)];            \
     FIO_ALIGN(64) name##__slot_s slot_[(max_concurrent_allocations)];          \
   } name##___state;                                                            \
-  /** Checks out a slot; returns its data block, or NULL when all are busy. */ \
+  /** Checks out a slot; returns NULL when all slots are in use. */            \
   FIO_SFUNC FIO_WARN_UNUSED type_T *name##_try(void) {                         \
     for (size_t w = 0;                                                         \
          w < FIO___SAFE_ALLOC_MAP_LEN(max_concurrent_allocations);             \
@@ -1385,18 +1403,341 @@ must be returned. The memory remains valid until its round-robin slot is reused.
     }                                                                          \
     return NULL;                                                               \
   }                                                                            \
-  /** Releases a slot previously returned by name##_try. */                    \
-  FIO_SFUNC void name##_free(type_T *ptr) {                                    \
+  /** Releases a slot previously returned by name##_try. Fails if foreign. */  \
+  FIO_SFUNC int name##_free(type_T *ptr) {                                     \
     size_t at = ((uintptr_t)ptr - (uintptr_t)name##___state.slot_) /           \
                 sizeof(name##__slot_s);                                        \
-    if (at < (size_t)(max_concurrent_allocations) &&                           \
-        ptr == name##___state.slot_[at].data_)                                 \
-      fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),       \
-                     ~FIO___SAFE_ALLOC_MAP_BIT(at));                           \
+    if (FIO_UNLIKELY(at >= (size_t)(max_concurrent_allocations) ||             \
+                     ptr != name##___state.slot_[at].data_))                   \
+      return -1;                                                               \
+    fio_atomic_and(name##___state.map_ + FIO___SAFE_ALLOC_MAP_POS(at),         \
+                   ~FIO___SAFE_ALLOC_MAP_BIT(at));                             \
+    return 0;                                                                  \
   }                                                                            \
   /** Returns the logical arena capacity in `type_T` units. */                 \
   FIO_IFUNC size_t name##_size(void) {                                         \
     return (size_t)((max_concurrent_allocations) * (units_per_allocation));    \
+  }
+
+/** Declares the functions defined by `FIO_STATIC_PAGE_ALLOC_DEF`. */
+#define FIO_STATIC_PAGE_ALLOC_DEC(extern, name, page_log, total_bytes)         \
+  /** Resets the lock. Call in the child process after `fork`. */              \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(void *is_null); \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */         \
+  extern int name##_free(void *mem, size_t bytes);                             \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */         \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned);     \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */          \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,                       \
+                                              size_t old_bytes,                \
+                                              size_t new_bytes,                \
+                                              size_t aligned_hint);
+
+/**
+ * Defines a page allocator over a static arena of `total_bytes` bytes, using
+ * pages of `2^page_log` bytes. The arena must be at least four pages long.
+ *
+ * Generates `name_alloc`, `name_realloc`, `name_free` and `name_on_fork`.
+ */
+#define FIO_STATIC_PAGE_ALLOC_DEF(extern, name, page_log, total_bytes)         \
+  FIO_ASSERT_STATIC((page_log) >= 0 &&                                         \
+                        (page_log) < sizeof(size_t) * CHAR_BIT &&              \
+                        ((size_t)1 << (page_log)) >= sizeof(size_t),           \
+                    "static page size must fit size_t and hold a word");       \
+  FIO_ASSERT_STATIC((total_bytes) >= (1ULL << ((page_log) + 2)) &&             \
+                        (total_bytes) <=                                       \
+                            SIZE_MAX - (((size_t)1 << (page_log)) - 1),        \
+                    "static arena size and page padding must be at least 4 "   \
+                    "pages long and fit size_t");                              \
+  /* Static Memory Allocator State */                                          \
+  static struct {                                                              \
+    fio_lock_line_s lock;                                                      \
+    uint64_t bitmap[1 + ((((total_bytes) + ((1ULL << (page_log)) - 1)) >>      \
+                          (page_log)) >>                                       \
+                         6)];                                                  \
+    uint8_t memory[(((total_bytes) + ((1ULL << (page_log)) - 1)) |             \
+                    ((1ULL << (page_log)) - 1))];                              \
+  } name##___state;                                                            \
+  /* Rounds up `bytes` to nearest number of pages. */                          \
+  FIO_IFUNC size_t name##___pages(size_t bytes) {                              \
+    return (bytes >> (page_log)) + !!(bytes & ((1ULL << (page_log)) - 1));     \
+  }                                                                            \
+  FIO_IFUNC size_t name##___pages_total(void) {                                \
+    return (((total_bytes) + ((1ULL << (page_log)) - 1)) >> (page_log));       \
+  }                                                                            \
+  /* Returns the first page-aligned address in the static buffer. */           \
+  FIO_IFUNC uint8_t *name##___static_buffer(void) {                            \
+    return name##___state.memory +                                             \
+           (((~(uintptr_t)name##___state.memory) + 1) &                        \
+            ((1ULL << (page_log)) - 1));                                       \
+  }                                                                            \
+  /* Returns the page index of `mem`, or SIZE_MAX if outside the arena. */     \
+  FIO_IFUNC size_t name##___pos(void *mem) {                                   \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)mem;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity)                        \
+      return SIZE_MAX;                                                         \
+    return (size_t)(address - start) >> (page_log);                            \
+  }                                                                            \
+  typedef struct {                                                             \
+    size_t first;                                                              \
+    size_t last;                                                               \
+    uint64_t head;                                                             \
+    uint64_t tail;                                                             \
+  } name##___bitmap_info_s;                                                    \
+  FIO_IFUNC name##___bitmap_info_s name##___bitmap_info(size_t at,             \
+                                                        size_t pages) {        \
+    const size_t end = at + pages - 1;                                         \
+    return (name##___bitmap_info_s){                                           \
+        .first = at >> 6,                                                      \
+        .last = end >> 6,                                                      \
+        .head = UINT64_MAX << (at & 63),                                       \
+        .tail = UINT64_MAX >> (63 - (end & 63)),                               \
+    };                                                                         \
+  }                                                                            \
+  /* Returns the distance from `at` to the first free run, or SIZE_MAX. */     \
+  FIO_IFUNC size_t name##___next_available(size_t at, size_t pages) {          \
+    const size_t total = name##___pages_total();                               \
+    if (!pages || at >= total || pages > total - at)                           \
+      return SIZE_MAX;                                                         \
+    const size_t original = at;                                                \
+    const size_t last_start = total - pages;                                   \
+    for (;;) {                                                                 \
+      name##___bitmap_info_s info = name##___bitmap_info(at, pages);           \
+      if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))       \
+        return SIZE_MAX;                                                       \
+      size_t word = info.first;                                                \
+      uint64_t busy = name##___state.bitmap[word] & info.head;                 \
+      if (info.first == info.last) {                                           \
+        /* Only bits shared by head and tail belong to this range. */          \
+        busy &= info.tail;                                                     \
+      } else if (!busy) {                                                      \
+        /* Every bit in an interior word belongs to this range. */             \
+        for (++word; word < info.last; ++word) {                               \
+          busy = name##___state.bitmap[word];                                  \
+          if (busy)                                                            \
+            break;                                                             \
+        }                                                                      \
+        if (word == info.last)                                                 \
+          busy = name##___state.bitmap[word] & info.tail;                      \
+      }                                                                        \
+      if (!busy)                                                               \
+        return at - original;                                                  \
+      /* Skip past the highest occupied page found in this word. */            \
+      at = (word << 6) + fio_msb_index_unsafe(busy) + 1;                       \
+      if (at > last_start)                                                     \
+        return SIZE_MAX;                                                       \
+    }                                                                          \
+  }                                                                            \
+  /* Attempt to occupy range, return error if unavailable (no allocation) */   \
+  FIO_IFUNC int name##___set_used(size_t at, size_t pages) {                   \
+    int err = 0;                                                               \
+    if (!pages || at >= name##___pages_total() ||                              \
+        pages > name##___pages_total() - at)                                   \
+      return -1;                                                               \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);             \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))         \
+      return -1;                                                               \
+    /* single word fast path */                                                \
+    if (info.first == info.last) {                                             \
+      info.head &= info.tail;                                                  \
+      fio_lock(&name##___state.lock.lock);                                     \
+      if ((name##___state.bitmap[info.first] & info.head))                     \
+        err = -1;                                                              \
+      else                                                                     \
+        name##___state.bitmap[info.first] |= info.head;                        \
+      fio_unlock(&name##___state.lock.lock);                                   \
+      return err;                                                              \
+    }                                                                          \
+    /* multi word test */                                                      \
+    fio_lock(&name##___state.lock.lock);                                       \
+    if ((name##___state.bitmap[info.first] & info.head))                       \
+      err = -1;                                                                \
+    for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)          \
+      err -= !!name##___state.bitmap[wrd];                                     \
+    err -= !!(name##___state.bitmap[info.last] & info.tail);                   \
+    if (!err) {                                                                \
+      name##___state.bitmap[info.first] |= info.head;                          \
+      for (size_t wrd = info.first + 1; !err && wrd < info.last; ++wrd)        \
+        name##___state.bitmap[wrd] = UINT64_MAX;                               \
+      name##___state.bitmap[info.last] |= info.tail;                           \
+    }                                                                          \
+    fio_unlock(&name##___state.lock.lock);                                     \
+    err = 0 - (!!err);                                                         \
+    return err;                                                                \
+  }                                                                            \
+  /* Clears range. Returns -1 if invalid or any requested bit was clear. */    \
+  FIO_SFUNC int name##___set_free(size_t at, size_t pages) {                   \
+    int err = 0;                                                               \
+    if (!pages || at >= name##___pages_total() ||                              \
+        pages > name##___pages_total() - at)                                   \
+      return -1;                                                               \
+    name##___bitmap_info_s info = name##___bitmap_info(at, pages);             \
+    if (info.last >= sizeof(name##___state.bitmap) / sizeof(uint64_t))         \
+      return -1;                                                               \
+    if (info.first == info.last) {                                             \
+      info.head &= info.tail;                                                  \
+      fio_lock(&name##___state.lock.lock);                                     \
+      err |= ((name##___state.bitmap[info.first] & info.head) != info.head);   \
+      name##___state.bitmap[info.first] &= ~info.head;                         \
+      fio_unlock(&name##___state.lock.lock);                                   \
+      if (err)                                                                 \
+        errno = EBADF;                                                         \
+      return err ? -1 : 0;                                                     \
+    }                                                                          \
+    fio_lock(&name##___state.lock.lock);                                       \
+    err |= ((name##___state.bitmap[info.first] & info.head) != info.head);     \
+    name##___state.bitmap[info.first] &= ~info.head;                           \
+    for (size_t wrd = info.first + 1; wrd < info.last; ++wrd) {                \
+      err |= (name##___state.bitmap[wrd] != UINT64_MAX);                       \
+      name##___state.bitmap[wrd] = 0;                                          \
+    }                                                                          \
+    err |= ((name##___state.bitmap[info.last] & info.tail) != info.tail);      \
+    name##___state.bitmap[info.last] &= ~info.tail;                            \
+    fio_unlock(&name##___state.lock.lock);                                     \
+    err = 0 - (!!err);                                                         \
+    if (err)                                                                   \
+      errno = EBADF;                                                           \
+    return err;                                                                \
+  }                                                                            \
+  /** Resets the lock. Call in the child process after `fork`. */              \
+  extern FIO_MAYBE_UNUSED FIO___TSAN_AVOID void name##_on_fork(                \
+      void *is_null) {                                                         \
+    (void)is_null;                                                             \
+    name##___state.lock.lock = FIO_LOCK_INIT;                                  \
+  }                                                                            \
+  /** Frees memory. Returns 0 on success, -1 on error (sets errno). */         \
+  extern int name##_free(void *mem, size_t bytes) {                            \
+    if (!mem)                                                                  \
+      return 0;                                                                \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)mem;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity || !bytes ||            \
+        bytes > capacity - (size_t)(address - start)) {                        \
+      errno = EINVAL;                                                          \
+      return -1; /* ERROR: not our memory / not allocated */                   \
+    }                                                                          \
+    const size_t at = (size_t)(address - start) >> (page_log);                 \
+    bytes = name##___pages(bytes);                                             \
+    if (bytes > name##___pages_total() - at) {                                 \
+      errno = EINVAL;                                                          \
+      return -1;                                                               \
+    }                                                                          \
+    /* move pointer to page boundary if user didn't pass allocation root  */   \
+    mem = name##___static_buffer() + (at << (page_log));                       \
+    /* zero out memory, mem is aligned, safe to de-reference. */               \
+    union {                                                                    \
+      void *ptr;                                                               \
+      size_t *wrd;                                                             \
+    } u = {.ptr = mem};                                                        \
+    for (size_t pages = 0; pages < bytes; ++pages) {                           \
+      const size_t offset = (pages << (page_log)) / sizeof(size_t);            \
+      for (size_t words = 0; words < ((1ULL << (page_log)) / sizeof(size_t));  \
+           ++words)                                                            \
+        u.wrd[offset + words] = 0;                                             \
+    }                                                                          \
+    return name##___set_free(name##___pos(mem), bytes);                        \
+  }                                                                            \
+  /** Allocates zeroed, page-aligned memory. Returns NULL on error. */         \
+  extern FIO_WARN_UNUSED void *name##_alloc(size_t bytes, size_t aligned) {    \
+    /* convert requested number of bytes to pages */                           \
+    bytes = name##___pages(bytes);                                             \
+    /* isolate alignment's lowest bit */                                       \
+    aligned = (aligned & ((~aligned) + 1));                                    \
+    aligned = aligned < (1ULL << (page_log)) ? (1ULL << (page_log)) : aligned; \
+    const uintptr_t aligned_head_mask = (aligned - 1);                         \
+    const uintptr_t aligned_tail_mask = ~aligned_head_mask;                    \
+    uint8_t *mem = name##___static_buffer();                                   \
+    if (!bytes)                                                                \
+      return NULL;                                                             \
+    if (aligned > ((total_bytes) >> 2)) {                                      \
+      errno = EINVAL;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (bytes > (((total_bytes) >> (page_log)) >> 1)) {                        \
+      errno = ENOMEM;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    for (;;) {                                                                 \
+      size_t next = name##___next_available(name##___pos(mem), bytes);         \
+      if (next == SIZE_MAX) {                                                  \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      mem += (next << (page_log));                                             \
+      if ((uintptr_t)mem > UINTPTR_MAX - aligned_head_mask) {                  \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      mem = (uint8_t *)(((uintptr_t)mem + aligned_head_mask) &                 \
+                        aligned_tail_mask);                                    \
+      if (name##___pos(mem) == SIZE_MAX) {                                     \
+        errno = ENOMEM;                                                        \
+        return NULL;                                                           \
+      }                                                                        \
+      if (name##___set_used(name##___pos(mem), bytes))                         \
+        continue;                                                              \
+      return mem;                                                              \
+    }                                                                          \
+    return NULL;                                                               \
+  }                                                                            \
+  /** Resizes memory; `aligned_hint` applies only if memory moves. */          \
+  extern FIO_WARN_UNUSED void *name##_realloc(void *old,                       \
+                                              size_t old_bytes,                \
+                                              size_t new_bytes,                \
+                                              size_t aligned_hint) {           \
+    old_bytes = name##___pages(old_bytes);                                     \
+    new_bytes = name##___pages(new_bytes);                                     \
+    if (new_bytes > (((total_bytes) >> (page_log)) >> 1)) {                    \
+      errno = ENOMEM;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (!old)                                                                  \
+      return name##_alloc((new_bytes << (page_log)), aligned_hint);            \
+    const uintptr_t start = (uintptr_t)name##___static_buffer();               \
+    const uintptr_t address = (uintptr_t)old;                                  \
+    const size_t capacity = name##___pages_total() << (page_log);              \
+    if (address < start || address - start >= capacity || !old_bytes ||        \
+        old_bytes > ((capacity - (size_t)(address - start)) >> (page_log))) {  \
+      errno = EINVAL;                                                          \
+      return NULL;                                                             \
+    }                                                                          \
+    if (old_bytes == new_bytes) {                                              \
+      return old;                                                              \
+    }                                                                          \
+    if (old_bytes < new_bytes) {                                               \
+      /* attempt to occupy adjacent pages, if success, return old */           \
+      if (!name##___set_used(                                                  \
+              name##___pos((uint8_t *)old + (old_bytes << (page_log))),        \
+              new_bytes - old_bytes))                                          \
+        return old;                                                            \
+      /* attempt to allocate, if success, copy and return new */               \
+      void *mem = name##_alloc(new_bytes << (page_log), aligned_hint);         \
+      if (!mem)                                                                \
+        return NULL;                                                           \
+      union {                                                                  \
+        void *ptr;                                                             \
+        size_t *wrd;                                                           \
+      } src = {.ptr = old}, dest = {.ptr = mem};                               \
+      for (size_t pages = 0; pages < old_bytes; ++pages) {                     \
+        const size_t offset = (pages << (page_log)) / sizeof(size_t);          \
+        for (size_t words = 0;                                                 \
+             words < ((1ULL << (page_log)) / sizeof(size_t));                  \
+             ++words)                                                          \
+          dest.wrd[offset + words] = src.wrd[offset + words];                  \
+      }                                                                        \
+      name##_free(old, (old_bytes << (page_log)));                             \
+      return mem;                                                              \
+    }                                                                          \
+    if (!new_bytes) {                                                          \
+      name##_free(old, (old_bytes << (page_log)));                             \
+      return NULL;                                                             \
+    }                                                                          \
+    name##_free((uint8_t *)old + (new_bytes << (page_log)),                    \
+                ((old_bytes - new_bytes) << (page_log)));                      \
+    return old;                                                                \
   }
 
 /* *****************************************************************************
@@ -1977,7 +2318,7 @@ Memory Leak Detection
 #define FIO___LEAK_COUNTER_DEF(name)                                           \
   size_t FIO_NAME(fio___leak_counter, name)(size_t i);                         \
   void FIO_NAME(fio___leak_counter_cleanup, name)(void *i);                    \
-  /* now do not need FIO_WEAK because all _DEF under completeTU gate,
+  /* now do not need FIO_WEAK because all _DEF under completeTU gate,          \
    * deleted to see once-silent link issues explicitly not only on windows */  \
   size_t FIO_NAME(fio___leak_counter, name)(size_t i) {                        \
     static volatile size_t counter = 0;                                        \
@@ -5815,6 +6156,338 @@ FIO_IFUNC uint32_t fio_utf8_peek(const char *str) {
 }
 
 /* *****************************************************************************
+System memory allocation
+***************************************************************************** */
+
+#ifndef FIO_MEM_SYS_STATIC_SIZE_LOG
+/** Fixed backend capacity log2 (28 == 256 MiB), excluding bitmap/page padding.
+ * Used only with FIO_MEM_SYS_FORCE_STATIC or without a native backend.
+ * Must be at least FIO_MEM_PAGE_SIZE_LOG + 2 (4 pages). */
+#define FIO_MEM_SYS_STATIC_SIZE_LOG 28
+#endif
+
+/**
+ * Allocates zeroed, page-aligned system memory (`bytes` rounded up to pages).
+ *
+ * `alignment_log` requests `2^alignment_log` alignment (0 to 24; 0 means page).
+ *
+ * Returns NULL if `bytes` is 0 or on failure (sets `errno`).
+ */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log);
+/**
+ * Resizes memory from `fio_mem_sys_alloc`, keeping its existing data.
+ *
+ * `old_len` must be the length used to allocate `mem`. A NULL `mem` allocates;
+ * a zero `new_len` frees and returns NULL.
+ *
+ * Returns the (possibly moved) memory, or NULL on failure, leaving `mem` valid.
+ */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log);
+/** Frees memory from `fio_mem_sys_alloc`; `bytes` must be its current length.
+ */
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes);
+
+/* Implement system based allocation */
+#if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
+
+FIO_ASSERT_STATIC(FIO_MEM_PAGE_SIZE_LOG >= 3 && FIO_MEM_PAGE_SIZE_LOG <= 24 &&
+                      FIO_MEM_PAGE_SIZE_LOG < sizeof(size_t) * CHAR_BIT,
+                  "system page size log must be in range 3-24 and fit size_t");
+
+/* Overflow is failure, never an unrounded successful allocation. */
+FIO_IFUNC size_t fio___mem_sys_length(size_t bytes) {
+  const size_t mask = ((size_t)1 << FIO_MEM_PAGE_SIZE_LOG) - 1;
+  if (bytes > SIZE_MAX - mask) {
+    errno = ENOMEM;
+    return 0;
+  }
+  return (bytes + mask) & ~mask;
+}
+
+FIO_IFUNC _Bool fio___mem_sys_request(size_t *bytes, uint8_t alignment_log) {
+  if (alignment_log > 24) {
+    errno = EINVAL;
+    return 0;
+  }
+  const size_t original = *bytes;
+  *bytes = fio___mem_sys_length(original);
+  return !original || *bytes;
+}
+
+/* Word-sized copies, using core's byte-access helpers to avoid type-aliasing
+ * assumptions about caller data or the declared static backing byte array. */
+FIO_SFUNC void fio___mem_sys_copy(void *dest, const void *src, size_t bytes) {
+  for (size_t i = 0; i < bytes; i += sizeof(uint64_t))
+    fio_u2buf64u((uint8_t *)dest + i, fio_buf2u64u((const uint8_t *)src + i));
+}
+
+#if !defined(FIO_MEM_SYS_FORCE_STATIC) &&                                      \
+    (FIO_OS_POSIX ||                                                           \
+     __has_include("sys/mman.h")) /* POSIX `mmap` based alloc */
+#include <sys/mman.h>
+
+/* Mitigates MAP_ANONYMOUS not being defined on older versions of MacOS */
+#if !defined(MAP_ANONYMOUS)
+#if defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#else
+#define MAP_ANONYMOUS 0
+#endif /* defined(MAP_ANONYMOUS) */
+#endif /* FIO_MEM_SYS_ALLOC */
+
+/** Allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  void *result;
+  if (!fio___mem_sys_request(&bytes, alignment_log) || !bytes)
+    return NULL;
+  const size_t alignment_mask = (1ULL << alignment_log) - 1;
+  const size_t alignment_size = (1ULL << alignment_log);
+/* hope for the best? */
+#ifdef MAP_ALIGNED
+  result = mmap(NULL,
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_ALIGNED(alignment_log),
+                -1,
+                0);
+#else
+  result = mmap(NULL,
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0);
+#endif /* MAP_ALIGNED */
+  if (result == MAP_FAILED)
+    return (void *)NULL;
+  if (((uintptr_t)result & alignment_mask)) {
+    munmap(result, bytes);
+    if (bytes > SIZE_MAX - alignment_size) {
+      errno = ENOMEM;
+      return NULL;
+    }
+    result = mmap(NULL,
+                  bytes + alignment_size,
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS,
+                  -1,
+                  0);
+    if (result == MAP_FAILED) {
+      return (void *)NULL;
+    }
+    const uintptr_t offset =
+        (alignment_size - ((uintptr_t)result & alignment_mask));
+    if (offset) {
+      munmap(result, offset);
+      result = (void *)((uintptr_t)result + offset);
+    }
+    munmap((void *)((uintptr_t)result + bytes), alignment_size - offset);
+  }
+  return result;
+}
+
+/** Re-allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  void *result;
+  if (!mem)
+    return fio_mem_sys_alloc(new_len, alignment_log);
+  if (!new_len)
+    goto free_mem;
+  if (!fio___mem_sys_request(&new_len, alignment_log))
+    return NULL;
+  old_len = fio___mem_sys_length(old_len);
+  if (!old_len)
+    return NULL;
+  if (new_len > old_len) {
+#if defined(__linux__)
+    result = mremap(mem, old_len, new_len, 0);
+    if (result != MAP_FAILED)
+      return result;
+#endif
+    result = mmap((void *)((uintptr_t)mem + old_len),
+                  new_len - old_len,
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS,
+                  -1,
+                  0);
+    if (result == (void *)((uintptr_t)mem + old_len)) {
+      result = mem;
+    } else {
+      /* copy and free */
+      if (result != MAP_FAILED) /* free the misplaced attempt */
+        munmap(result, new_len - old_len);
+      result =
+          fio_mem_sys_alloc(new_len, alignment_log); /* allocate new memory */
+      if (!result) {
+        return (void *)NULL;
+      }
+      fio___mem_sys_copy(result, mem, old_len);
+      munmap(mem, old_len); /* free original memory */
+    }
+    return result;
+  }
+  if (old_len != new_len) /* remove dangling pages */
+    munmap((void *)((uintptr_t)mem + new_len), old_len - new_len);
+  return mem;
+
+free_mem:
+  fio_mem_sys_free(mem, old_len);
+  mem = NULL;
+  return NULL;
+}
+
+/* frees memory using `munmap`. */
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  if (!mem)
+    return;
+  bytes = fio___mem_sys_length(bytes);
+  if (bytes)
+    munmap(mem, bytes);
+}
+
+/* Windows Allocation */
+#elif !defined(FIO_MEM_SYS_FORCE_STATIC) && FIO_OS_WIN
+#include <memoryapi.h>
+
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  if (!mem)
+    return;
+  if (!VirtualFree(mem, 0, MEM_RELEASE))
+    FIO_LOG_ERROR("Memory address at %p couldn't be returned to the system",
+                  mem);
+  (void)bytes;
+}
+
+/** Allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  void *result;
+  if (!fio___mem_sys_request(&bytes, alignment_log) || !bytes)
+    return NULL;
+  if (bytes > SIZE_MAX / 4) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  size_t attempts = 0;
+  static uintptr_t next_alloc = 1;
+  static fio_lock_line_s hint_lock;
+  uintptr_t hint;
+  const uintptr_t alignment_rounder = (1ULL << alignment_log) - 1;
+  const uintptr_t alignment_mask = ~alignment_rounder;
+  do {
+    /* Only address-hint bookkeeping is shared, not the system call itself. */
+    fio_lock(&hint_lock.lock);
+    hint = (next_alloc + alignment_rounder) & alignment_mask;
+    next_alloc = hint + (bytes << 2);
+    fio_unlock(&hint_lock.lock);
+    result =
+        VirtualAlloc((void *)hint, (bytes << 2), MEM_RESERVE, PAGE_READWRITE);
+  } while (!result && (attempts++) < 1024);
+  if (result) {
+    void *const reserved = result;
+    result = VirtualAlloc(reserved, bytes, MEM_COMMIT, PAGE_READWRITE);
+    FIO_ASSERT_DEBUG(result, "couldn't commit memory after reservation?!");
+    if (!result) { /* release the reservation rather than leak it */
+      VirtualFree(reserved, 0, MEM_RELEASE);
+      errno = ENOMEM;
+    }
+  } else {
+    FIO_LOG_ERROR("Couldn't allocate memory from the system, error %zu."
+                  "\n\t%zu attempts with final address %p",
+                  (size_t)GetLastError(),
+                  attempts,
+                  (void *)hint);
+    errno = ENOMEM;
+  }
+  return result;
+}
+
+/** Re-allocates memory using the system's allocator, enforcing alignment. */
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  if (!mem)
+    return fio_mem_sys_alloc(new_len, alignment_log);
+  if (!new_len)
+    goto free_mem;
+  if (!fio___mem_sys_request(&new_len, alignment_log))
+    return NULL;
+  old_len = fio___mem_sys_length(old_len);
+  if (!old_len)
+    return NULL;
+  if (new_len > old_len) {
+    /* extend allocation */
+    void *tmp = VirtualAlloc((void *)((uintptr_t)mem + old_len),
+                             new_len - old_len,
+                             MEM_COMMIT,
+                             PAGE_READWRITE);
+    if (tmp)
+      return mem;
+    /* Alloc, Copy, Free... sorry... */
+    tmp = fio_mem_sys_alloc(new_len, alignment_log);
+    if (!tmp) {
+      FIO_LOG_ERROR("system realloc failed to allocate memory.");
+      return NULL;
+    }
+    fio___mem_sys_copy(tmp, mem, old_len);
+    fio_mem_sys_free(mem, old_len);
+    mem = tmp;
+  } else if (old_len > new_len) {
+    /* shrink allocation */
+    if (!VirtualFree((void *)((uintptr_t)mem + new_len),
+                     old_len - new_len,
+                     MEM_DECOMMIT))
+      FIO_LOG_ERROR("failed to decommit memory range @ %p.", mem);
+  }
+  return mem;
+free_mem:
+  fio_mem_sys_free(mem, old_len);
+  mem = NULL;
+  return NULL;
+}
+
+#else /* FIO_OS_POSIX / FIO_OS_WIN => unknown...? */
+
+/* The implementation TU owns the fixed backend's single arena. */
+FIO_ASSERT_STATIC(FIO_MEM_SYS_STATIC_SIZE_LOG >= FIO_MEM_PAGE_SIZE_LOG &&
+                      FIO_MEM_SYS_STATIC_SIZE_LOG < sizeof(size_t) * CHAR_BIT,
+                  "static memory size must hold pages and fit size_t");
+FIO_STATIC_PAGE_ALLOC_DEF(FIO_SFUNC,
+                          fio___mem_sys_static,
+                          FIO_MEM_PAGE_SIZE_LOG,
+                          ((size_t)1 << FIO_MEM_SYS_STATIC_SIZE_LOG))
+
+FIO_MAYBE_UNUSED void *fio_mem_sys_alloc(size_t bytes, uint8_t alignment_log) {
+  return fio___mem_sys_static_alloc(
+      bytes,
+      (size_t)1 << (alignment_log < 24 ? alignment_log : 24));
+}
+
+FIO_MAYBE_UNUSED void fio_mem_sys_free(void *mem, size_t bytes) {
+  (void)fio___mem_sys_static_free(mem, bytes);
+}
+
+FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
+                                           size_t old_len,
+                                           size_t new_len,
+                                           uint8_t alignment_log) {
+  return fio___mem_sys_static_realloc(
+      mem,
+      old_len,
+      new_len,
+      (size_t)1 << (alignment_log < 24 ? alignment_log : 24));
+}
+
+#endif /* FIO_OS_POSIX / FIO_OS_WIN */
+#endif /* extern */
+
+/* *****************************************************************************
 C++ extern end
 ***************************************************************************** */
 /* support C++ */
@@ -5966,6 +6639,7 @@ FIO_CRYPTO            Poor-man's Cryptographic Elements
 #undef FIO_ED25519
 #undef FIO_HKDF
 #undef FIO_LYRA2
+#undef FIO_MLDSA
 #undef FIO_MLKEM
 #undef FIO_OTP
 #undef FIO_P256
@@ -5987,6 +6661,7 @@ FIO_CRYPTO            Poor-man's Cryptographic Elements
 #define FIO_ED25519
 #define FIO_HKDF
 #define FIO_LYRA2
+#define FIO_MLDSA
 #define FIO_MLKEM
 #define FIO_OTP
 #define FIO_P256
@@ -6290,6 +6965,14 @@ FIO_MAP Ordering & Naming Shortcut
 #undef FIO_ED25519
 #define FIO_SHA3
 #define FIO_ED25519
+#endif
+
+/* ML-DSA: standalone selection pulls only SHAKE and the RNG (not FIO_CRYPTO) */
+#if defined(FIO_MLDSA)
+#undef FIO_SHA3
+#undef FIO_RAND
+#define FIO_SHA3
+#define FIO_RAND
 #endif
 
 #if defined(FIO_CHACHA) || defined(FIO_SHA1) || defined(FIO_SHA2) ||           \
@@ -14285,6 +14968,26 @@ iMap Creation Macro
     while (a->w && !is_valid_fn((a->ary + a->w - 1)))                          \
       --a->w;                                                                  \
     return 0;                                                                  \
+  }                                                                            \
+  /** Removes and returns an object. Returns all zeros on error/missing. */    \
+  FIO_IFUNC array_type FIO_NAME(array_name,                                    \
+                                extract)(FIO_NAME(array_name, s) * a,          \
+                                         array_type obj) {                     \
+    array_type old = (array_type){0};                                          \
+    array_type zeroed_ = (array_type){0};                                      \
+    if (!a || !is_valid_fn((&obj)) || is_valid_fn((&zeroed_)))                 \
+      return old;                                                              \
+    FIO_NAME(array_name, seeker_s) s = FIO_NAME(array_name, seek)(a, &obj);    \
+    if (s.pos >= a->w)                                                         \
+      return old;                                                              \
+    old = a->ary[s.pos];                                                       \
+    a->ary[s.pos] = zeroed_;                                                   \
+    FIO_NAME(array_name, imap)(a)[s.ipos] = (imap_type)(~(imap_type)0);        \
+    --a->count;                                                                \
+    if (!is_valid_fn((&zeroed_)))                                              \
+      while (a->w && !is_valid_fn((a->ary + a->w - 1)))                        \
+        --a->w;                                                                \
+    return old;                                                                \
   }
 
 #ifndef FIO_TYPEDEF_IMAP_REALLOC
@@ -23120,9 +23823,9 @@ FIO_SFUNC fio_buf_info_s fio___sock_addr2txt(struct sockaddr *addr,
                   len,
                   r.buf,
                   64,
-                  port,
-                  16,
-                  (NI_NUMERICHOST | (with_port ? NI_NUMERICSERV : 0))))
+                  (with_port ? port : NULL),
+                  (with_port ? 16 : 0),
+                  (NI_NUMERICHOST | NI_NUMERICSERV)))
     goto finish;
   r.len = FIO_STRLEN(r.buf);
   if (with_port) {
@@ -23804,7 +24507,7 @@ State Callback Global State and Locks
 ***************************************************************************** */
 /* use `weak` instead of `static` to make sure state callbacks are global. */
 FIO_WEAK_VAR fio___state_map_s FIO___STATE_TASKS_ARRAY[FIO_CALL_NEVER + 1];
-FIO_WEAK_VAR fio_lock_i FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER + 1];
+FIO_WEAK_VAR fio_lock_line_s FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER + 1];
 /* The initialize queue lock protects this state and the deferred task list.
  * 0: not started, 1: preparing snapshot, 2: dispatching, 3: complete. */
 typedef struct fio___state_pending_s {
@@ -23817,9 +24520,9 @@ FIO_WEAK_VAR fio___state_pending_s *fio___state_init_pending_tail;
 
 FIO_IFUNC void fio_state_callback_clear_all(void) {
   for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     fio___state_map_destroy(FIO___STATE_TASKS_ARRAY + i);
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
   }
   FIO_LOG_DEBUG2("(%d) fio_state_callback maps have been cleared.",
                  fio_getpid());
@@ -23838,7 +24541,7 @@ SFUNC void fio_state_callback_add(fio_state_event_type_e e,
     return;
   fio___state_task_s t = {.func = func, .arg = arg};
   unsigned phase = 0;
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (e == FIO_CALL_ON_INITIALIZE)
     phase = fio___state_init_phase;
   if (phase == 2) {
@@ -23855,7 +24558,7 @@ SFUNC void fio_state_callback_add(fio_state_event_type_e e,
     fio___state_init_pending_tail = p;
   }
   fio___state_map_set(FIO___STATE_TASKS_ARRAY + (uintptr_t)e, t, 0);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (phase == 3)
     func(arg);
 }
@@ -23868,9 +24571,9 @@ SFUNC int fio_state_callback_remove(fio_state_event_type_e e,
     return -1;
   int ret;
   fio___state_task_s t = {.func = func, .arg = arg};
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   ret = fio___state_map_remove(FIO___STATE_TASKS_ARRAY + (uintptr_t)e, t);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   return ret;
 }
 
@@ -23878,9 +24581,9 @@ SFUNC int fio_state_callback_remove(fio_state_event_type_e e,
 SFUNC void fio_state_callback_clear(fio_state_event_type_e e) {
   if ((uintptr_t)e >= FIO_CALL_NEVER)
     return;
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   fio___state_map_destroy(FIO___STATE_TASKS_ARRAY + (uintptr_t)e);
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
 }
 
 FIO_SFUNC void fio___state_cleanup_task_at_exit(void *ignr_); /* fwd decl */
@@ -23908,7 +24611,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   if (e == FIO_CALL_IN_CHILD) {
     /* make sure the `in_child` events re-initializes all locks (child only). */
     for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-      FIO___STATE_TASKS_ARRAY_LOCK[i] = FIO_LOCK_INIT;
+      FIO___STATE_TASKS_ARRAY_LOCK[i].lock = FIO_LOCK_INIT;
     }
     fio_rand_on_fork(NULL); /* re-seed, so child and parent streams diverge */
   }
@@ -23920,17 +24623,17 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   size_t len = 0;
   if (e == FIO_CALL_ON_INITIALIZE) {
     /* FIO_CALL_ON_INITIALIZE should run only once */
-    if (fio_trylock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_NEVER))
+    if (fio_trylock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_NEVER].lock))
       return;
     /* State initialization that should run only once */
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
     fio___state_init_phase = 1;
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
     for (size_t i = 0; i < FIO_CALL_NEVER; ++i)
       if (i != FIO_CALL_ON_INITIALIZE) {
-        fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+        fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
         fio___state_map_reserve(FIO___STATE_TASKS_ARRAY + i, 32);
-        fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+        fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
       }
     fio_state_callback_add(FIO_CALL_AFTER_EXIT,
                            fio___state_cleanup_task_at_exit,
@@ -23938,7 +24641,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   }
 
   /* copy task queue while holding the lock */
-  fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   FIO_LOG_DEBUG2("(%d) scheduling %s callbacks (%zu tasks).",
                  (int)(fio_getpid()),
                  FIO___STATE_TASKS_NAMES[e],
@@ -23955,7 +24658,7 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
   }
   if (e == FIO_CALL_ON_INITIALIZE)
     fio___state_init_phase = 2;
-  fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + (uintptr_t)e);
+  fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[(uintptr_t)e].lock);
   if (!len && e != FIO_CALL_ON_INITIALIZE)
     return;
 
@@ -23976,17 +24679,17 @@ SFUNC void fio_state_callback_force(fio_state_event_type_e e) {
      * never held while invoking a callback (callbacks may register callbacks).
      */
     for (;;) {
-      fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+      fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
       fio___state_pending_s *p = fio___state_init_pending_head;
       if (!p) {
         fio___state_init_phase = 3;
-        fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+        fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
         break;
       }
       fio___state_init_pending_head = p->next;
       if (!p->next)
         fio___state_init_pending_tail = NULL;
-      fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + FIO_CALL_ON_INITIALIZE);
+      fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[FIO_CALL_ON_INITIALIZE].lock);
       p->task.func(p->task.arg);
       FIO_MEM_FREE(p, sizeof(*p));
     }
@@ -24002,10 +24705,10 @@ Debug Helpers
 FIO_IFUNC void fio_state_callback_print_state(void) {
   FIO_LOG2STDERR("DEBUG:    fio_state_callback maps state:");
   for (size_t i = 0; i < FIO_CALL_NEVER; ++i) {
-    fio_lock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_lock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     const size_t count = FIO___STATE_TASKS_ARRAY[i].count;
     const size_t capa = fio___state_map_capa(FIO___STATE_TASKS_ARRAY + i);
-    fio_unlock(FIO___STATE_TASKS_ARRAY_LOCK + i);
+    fio_unlock(&FIO___STATE_TASKS_ARRAY_LOCK[i].lock);
     fprintf(stderr,
             "\t%-32s %-4zu out of %-4zu\n",
             FIO___STATE_TASKS_NAMES[i],
@@ -26994,288 +27697,15 @@ Helpers and System Memory Allocation
 #ifndef H___FIO_MEM_INCLUDE_ONCE___H
 #define H___FIO_MEM_INCLUDE_ONCE___H
 
-#define FIO_MEM_BYTES2PAGES(size)                                              \
-  ((size > (SIZE_MAX - ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)))                  \
-       ? size                                                                  \
-       : (((size_t)(size) + ((1UL << FIO_MEM_PAGE_SIZE_LOG) - 1)) &            \
-          ((~(size_t)0) << FIO_MEM_PAGE_SIZE_LOG)))
-
-/* *****************************************************************************
-
-
-
-POSIX Allocation
-
-
-
-***************************************************************************** */
-#if FIO_OS_POSIX || __has_include("sys/mman.h")
-#include <sys/mman.h>
-
-/* Mitigates MAP_ANONYMOUS not being defined on older versions of MacOS */
-#if !defined(MAP_ANONYMOUS)
-#if defined(MAP_ANON)
-#define MAP_ANONYMOUS MAP_ANON
-#else
-#define MAP_ANONYMOUS 0
-#endif /* defined(MAP_ANONYMOUS) */
-#endif /* FIO_MEM_SYS_ALLOC */
-
-/* inform the compiler that the returned value is aligned on 16 byte marker */
-#if __clang__ || __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ > 8)
-#define FIO_PAGE_ALIGN                                                         \
-  __attribute__((assume_aligned((1UL << FIO_MEM_PAGE_SIZE_LOG))))
-#define FIO_PAGE_ALIGN_NEW                                                     \
-  __attribute__((malloc, assume_aligned((1UL << FIO_MEM_PAGE_SIZE_LOG))))
-#else
-#define FIO_PAGE_ALIGN
-#define FIO_PAGE_ALIGN_NEW
-#endif /* (__clang__ || __GNUC__)... */
-
-/*
- * allocates memory using `mmap`, but enforces alignment.
- */
-FIO_SFUNC void *FIO_MEM_SYS_ALLOC_def_func(size_t bytes,
-                                           uint8_t alignment_log) {
-  void *result;
-  FIO_ASSERT((alignment_log < 25),
-             "`alignment_log > 24` out of range in FIO_MEM_SYS_ALLOC");
-  static void *next_alloc = (void *)0x01;
-  const size_t alignment_mask = (1ULL << alignment_log) - 1;
-  const size_t alignment_size = (1ULL << alignment_log);
-  bytes = FIO_MEM_BYTES2PAGES(bytes);
-  void *next_hint = next_alloc =
-      (void *)(((uintptr_t)next_alloc + alignment_mask) & (~alignment_mask));
-/* hope for the best? */
-#ifdef MAP_ALIGNED
-  result = mmap(next_hint,
-                bytes,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_ALIGNED(alignment_log),
-                -1,
-                0);
-#else
-  result = mmap(next_hint,
-                bytes,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0);
-#endif /* MAP_ALIGNED */
-  if (result == MAP_FAILED)
-    return (void *)NULL;
-  if (((uintptr_t)result & alignment_mask)) {
-    munmap(result, bytes);
-    result = mmap(NULL,
-                  bytes + alignment_size,
-                  PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANONYMOUS,
-                  -1,
-                  0);
-    if (result == MAP_FAILED) {
-      return (void *)NULL;
-    }
-    const uintptr_t offset =
-        (alignment_size - ((uintptr_t)result & alignment_mask));
-    if (offset) {
-      munmap(result, offset);
-      result = (void *)((uintptr_t)result + offset);
-    }
-    munmap((void *)((uintptr_t)result + bytes), alignment_size - offset);
-    next_alloc = (void *)((uintptr_t)result + (bytes << 2));
-  }
-  return result;
-}
-
-/*
- * Re-allocates memory using `mmap`, enforcing alignment.
- */
-FIO_SFUNC void *FIO_MEM_SYS_REALLOC_def_func(void *mem,
-                                             size_t old_len,
-                                             size_t new_len,
-                                             uint8_t alignment_log) {
-  old_len = FIO_MEM_BYTES2PAGES(old_len);
-  new_len = FIO_MEM_BYTES2PAGES(new_len);
-  if (new_len > old_len) {
-    void *result;
-#if defined(__linux__)
-    result = mremap(mem, old_len, new_len, 0);
-    if (result != MAP_FAILED)
-      return result;
-#endif
-    result = mmap((void *)((uintptr_t)mem + old_len),
-                  new_len - old_len,
-                  PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANONYMOUS,
-                  -1,
-                  0);
-    if (result == (void *)((uintptr_t)mem + old_len)) {
-      result = mem;
-    } else {
-      /* copy and free */
-      if (result != MAP_FAILED) /* free the misplaced attempt */
-        munmap(result, new_len - old_len);
-      result =
-          FIO_MEM_SYS_ALLOC_def_func(new_len,
-                                     alignment_log); /* allocate new memory */
-      if (!result) {
-        return (void *)NULL;
-      }
-      FIO_MEMCPY(result, mem, old_len); /* copy data */
-      munmap(mem, old_len);             /* free original memory */
-    }
-    return result;
-  }
-  if (old_len != new_len) /* remove dangling pages */
-    munmap((void *)((uintptr_t)mem + new_len), old_len - new_len);
-  return mem;
-}
-
-/* frees memory using `munmap`. */
-FIO_IFUNC void FIO_MEM_SYS_FREE_def_func(void *mem, size_t bytes) {
-  bytes = FIO_MEM_BYTES2PAGES(bytes);
-  munmap(mem, bytes);
-}
-
-/* *****************************************************************************
-
-
-
-Windows Allocation
-
-
-
-***************************************************************************** */
-#elif FIO_OS_WIN
-#include <memoryapi.h>
-
-FIO_IFUNC void FIO_MEM_SYS_FREE_def_func(void *mem, size_t bytes) {
-  bytes = FIO_MEM_BYTES2PAGES(bytes);
-  if (!VirtualFree(mem, 0, MEM_RELEASE))
-    FIO_LOG_ERROR("Memory address at %p couldn't be returned to the system",
-                  mem);
-  (void)bytes;
-}
-
-FIO_IFUNC void *FIO_MEM_SYS_ALLOC_def_func(size_t bytes,
-                                           uint8_t alignment_log) {
-  // return aligned_alloc((pages << 12), (1UL << alignment_log));
-  void *result;
-  size_t attempts = 0;
-  static void *next_alloc = (void *)0x01;
-  const uintptr_t alignment_rounder = (1ULL << alignment_log) - 1;
-  const uintptr_t alignment_mask = ~alignment_rounder;
-  bytes = FIO_MEM_BYTES2PAGES(bytes);
-  do {
-    next_alloc =
-        (void *)(((uintptr_t)next_alloc + alignment_rounder) & alignment_mask);
-    FIO_ASSERT_DEBUG(!((uintptr_t)next_alloc & alignment_rounder),
-                     "alignment allocation rounding error?");
-    result =
-        VirtualAlloc(next_alloc, (bytes << 2), MEM_RESERVE, PAGE_READWRITE);
-    next_alloc = (void *)((uintptr_t)next_alloc + (bytes << 2));
-  } while (!result && (attempts++) < 1024);
-  if (result) {
-    void *const reserved = result;
-    result = VirtualAlloc(reserved, bytes, MEM_COMMIT, PAGE_READWRITE);
-    FIO_ASSERT_DEBUG(result, "couldn't commit memory after reservation?!");
-    if (!result) /* release the reservation rather than leak it */
-      VirtualFree(reserved, 0, MEM_RELEASE);
-  } else {
-    FIO_LOG_ERROR("Couldn't allocate memory from the system, error %zu."
-                  "\n\t%zu attempts with final address %p",
-                  GetLastError(),
-                  attempts,
-                  next_alloc);
-  }
-  return result;
-}
-
-FIO_IFUNC void *FIO_MEM_SYS_REALLOC_def_func(void *mem,
-                                             size_t old_len,
-                                             size_t new_len,
-                                             uint8_t alignment_log) {
-  if (!new_len)
-    goto free_mem;
-  old_len = FIO_MEM_BYTES2PAGES(old_len);
-  new_len = FIO_MEM_BYTES2PAGES(new_len);
-  if (new_len > old_len) {
-    /* extend allocation */
-    void *tmp = VirtualAlloc((void *)((uintptr_t)mem + old_len),
-                             new_len - old_len,
-                             MEM_COMMIT,
-                             PAGE_READWRITE);
-    if (tmp)
-      return mem;
-    /* Alloc, Copy, Free... sorry... */
-    tmp = FIO_MEM_SYS_ALLOC_def_func(new_len, alignment_log);
-    if (!tmp) {
-      FIO_LOG_ERROR("sysem realloc failed to allocate memory.");
-      return NULL;
-    }
-    FIO_MEMCPY(tmp, mem, old_len);
-    FIO_MEM_SYS_FREE_def_func(mem, old_len);
-    mem = tmp;
-  } else if (old_len > new_len) {
-    /* shrink allocation */
-    if (!VirtualFree((void *)((uintptr_t)mem + new_len),
-                     old_len - new_len,
-                     MEM_DECOMMIT))
-      FIO_LOG_ERROR("failed to decommit memory range @ %p.", mem);
-  }
-  return mem;
-free_mem:
-  FIO_MEM_SYS_FREE_def_func(mem, old_len);
-  mem = NULL;
-  return NULL;
-}
-
-/* *****************************************************************************
-
-
-Unknown OS... Unsupported?
-
-
-***************************************************************************** */
-#else /* FIO_OS_POSIX / FIO_OS_WIN => unknown...? */
-
-#ifdef FIO_MALLOC_OVERRIDE_SYSTEM
-#error Cannot redefine malloc on this system, no other allocator available.
-#endif
-
-FIO_IFUNC void *FIO_MEM_SYS_ALLOC_def_func(size_t bytes,
-                                           uint8_t alignment_log) {
-  // return aligned_alloc((pages << 12), (1UL << alignment_log));
-  exit(-1);
-  (void)bytes;
-  (void)alignment_log;
-}
-
-FIO_IFUNC void *FIO_MEM_SYS_REALLOC_def_func(void *mem,
-                                             size_t old_len,
-                                             size_t new_len,
-                                             uint8_t alignment_log) {
-  (void)old_len;
-  (void)alignment_log;
-  new_len = FIO_MEM_BYTES2PAGES(new_len);
-  return realloc(mem, new_len);
-}
-
-FIO_IFUNC void FIO_MEM_SYS_FREE_def_func(void *mem, size_t bytes) {
-  free(mem);
-  (void)bytes;
-}
-
-#endif /* FIO_OS_POSIX / FIO_OS_WIN */
 /* *****************************************************************************
 Overridable system allocation macros
 ***************************************************************************** */
 #ifndef FIO_MEM_SYS_ALLOC
 #define FIO_MEM_SYS_ALLOC(pages, alignment_log)                                \
-  FIO_MEM_SYS_ALLOC_def_func((pages), (alignment_log))
+  fio_mem_sys_alloc((pages), (alignment_log))
 #define FIO_MEM_SYS_REALLOC(ptr, old_pages, new_pages, alignment_log)          \
-  FIO_MEM_SYS_REALLOC_def_func((ptr), (old_pages), (new_pages), (alignment_log))
-#define FIO_MEM_SYS_FREE(ptr, pages) FIO_MEM_SYS_FREE_def_func((ptr), (pages))
+  fio_mem_sys_realloc((ptr), (old_pages), (new_pages), (alignment_log))
+#define FIO_MEM_SYS_FREE(ptr, pages) fio_mem_sys_free((ptr), (pages))
 #endif /* FIO_MEM_SYS_ALLOC */
 
 #endif /* H___FIO_MEM_INCLUDE_ONCE___H */
@@ -29776,6 +30206,795 @@ Memory pool cleanup
 #undef FIO_MEMORY_UNLOCK
 
 /* don't undefine FIO_MEMORY_NAME due to possible use in allocation macros */
+/* ************************************************************************* */
+#if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
+#define FIO___DEV___           /* Development inclusion - ignore line */
+#define FIO_QUEUE             /* Development inclusion - ignore line */
+#include "./include.h"         /* Development inclusion - ignore line */
+#endif                         /* Development inclusion - ignore line */
+/* *****************************************************************************
+
+
+
+
+                                Task / Timer Queues
+                                (Event Loop Engine)
+
+
+
+Copyright and License: see header file (000 copyright.h) or top of file
+***************************************************************************** */
+#if defined(FIO_QUEUE) && !defined(H___FIO_QUEUE___H)
+#define H___FIO_QUEUE___H
+
+/* *****************************************************************************
+Queue Type(s)
+***************************************************************************** */
+
+#ifndef FIO_QUEUE_RESERVED_TASK_COUNT
+/** The maximum number of tasks the queue could hold. */
+#define FIO_QUEUE_RESERVED_TASK_COUNT 524288
+#endif
+
+#ifndef FIO_QUEUE_DYNAMIC_ALLOC
+#define FIO_QUEUE_DYNAMIC_ALLOC 1
+#endif
+
+/** Task information */
+typedef struct {
+  /** The function to call */
+  void (*fn)(void *udata1, void *udata2);
+  /** Opaque user data pointer */
+  void *udata1;
+  /** Opaque user data pointer */
+  void *udata2;
+} fio_queue_task_s;
+
+/** The queue object - should be considered opaque (or, at least, read only). */
+typedef struct {
+  struct {
+    /** Head / Tail lock. */
+    fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
+    /** Current block (block[0].udata1 links to the next block). */
+    fio_queue_task_s *volatile tasks;
+    /** Index of the last pushed (head, release) / popped (tail) task. */
+    volatile size_t pos;
+    char padding___[FIO_CACHE_LINE_SIZE -
+                    (sizeof(size_t) + sizeof(fio_queue_task_s *))];
+  } head, tail;
+  /** Global lock (consumer list) */
+  fio_lock_i lock[FIO_CACHE_LINE_SIZE / sizeof(fio_lock_i)];
+  /** linked lists of consumer threads. */
+  FIO_LIST_NODE consumers;
+  /** Workers waiting (or about to wait) on a group condition variable. */
+  volatile size_t sleepers;
+} fio_queue_s;
+
+/* *****************************************************************************
+Queue API
+***************************************************************************** */
+
+/** May be used to initialize global, static memory, queues. */
+#define FIO_QUEUE_STATIC_INIT(queue)                                          \
+  { .consumers = FIO_LIST_INIT((queue).consumers), }
+
+/** Initializes a fio_queue_s object. */
+FIO_IFUNC void fio_queue_init(fio_queue_s *q);
+
+/** Destroys a queue and re-initializes it, after freeing any used resources. */
+SFUNC void fio_queue_destroy(fio_queue_s *q);
+
+/** Pushes a task to the queue. Returns -1 on error. */
+SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
+
+/**
+ * Pushes a task to the queue, offering named arguments for the task.
+ * Returns -1 on error.
+ */
+#define fio_queue_push(q, ...)                                                \
+  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
+
+/** Tries to perform a task from the queue. Returns -1 if no task performed. */
+SFUNC int fio_queue_perform_try(fio_queue_s *q);
+
+/** Performs a task from the queue. Returns -1 on error (queue empty). */
+SFUNC int fio_queue_perform(fio_queue_s *q);
+
+/** Performs all tasks in the queue. */
+SFUNC void fio_queue_perform_all(fio_queue_s *q);
+
+/** returns true if the queue appears empty. */
+FIO_IFUNC bool fio_queue_is_empty(fio_queue_s *q);
+
+/** Adds worker / consumer threads to perform the jobs in the queue. */
+SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
+
+/**
+ * Signals all worker threads to stop performing tasks and terminate.
+ *
+ * Returns the number of worker groups signaled. Does NOT wait and does NOT
+ * promise that pending tasks are performed.
+ */
+SFUNC size_t fio_queue_workers_stop(fio_queue_s *q);
+
+/**
+ * Signals all worker threads to stop, waiting for them to complete.
+ *
+ * If the queue had workers, pending tasks are performed before returning.
+ */
+SFUNC void fio_queue_workers_join(fio_queue_s *q);
+
+/** Wakes a worker per group (woken workers wake others while tasks remain). */
+SFUNC void fio_queue_workers_wake(fio_queue_s *q);
+
+/* *****************************************************************************
+Timer Queue Types and API
+***************************************************************************** */
+
+typedef struct fio___timer_event_s fio___timer_event_s;
+
+typedef struct {
+  FIO___LOCK_TYPE lock;
+  fio___timer_event_s *next;
+} fio_timer_queue_s;
+
+#if FIO_USE_THREAD_MUTEX_TMP
+#define FIO_TIMER_QUEUE_INIT                                                   \
+  { .lock = ((fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT) }
+#else
+#define FIO_TIMER_QUEUE_INIT                                                   \
+  { .lock = FIO_LOCK_INIT }
+#endif
+
+typedef struct {
+  /** The timer function. If it returns a non-zero value, the timer stops. */
+  int (*fn)(void *, void *);
+  /** Opaque user data. */
+  void *udata1;
+  /** Opaque user data. */
+  void *udata2;
+  /** Called when the timer is done (finished). */
+  void (*on_finish)(void *, void *);
+  /** Timer interval, in milliseconds. */
+  uint32_t every;
+  /** The number of times the timer should be performed. -1 == infinity. */
+  int32_t repetitions;
+  /** Millisecond at which to start. If missing, filled automatically. */
+  int64_t start_at;
+} fio_timer_schedule_args_s;
+
+/** Adds a time-bound event to the timer queue. */
+SFUNC void fio_timer_schedule(fio_timer_queue_s *timer_queue,
+                              fio_timer_schedule_args_s args);
+
+/** A MACRO allowing named arguments to be used. See fio_timer_schedule_args_s.
+ */
+#define fio_timer_schedule(timer_queue, ...)                                   \
+  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
+
+/** Pushes due events from the timer queue to an event queue. */
+SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
+                                  fio_timer_queue_s *timer_queue,
+                                  int64_t now_in_milliseconds);
+
+/*
+ * Returns the millisecond at which the next event should occur.
+ *
+ * If no timer is due (list is empty), returns the maximum possible value.
+ *
+ * NOTE: unless manually specified, millisecond timers are relative to
+ * `fio_time_milli()`.
+ */
+FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue);
+
+/**
+ * Clears any waiting timer bound tasks.
+ *
+ * NOTE:
+ *
+ * The timer queue must NEVER be freed when there's a chance that timer tasks
+ * are waiting to be performed in a `fio_queue_s`.
+ *
+ * This is due to the fact that the tasks may try to reschedule themselves (if
+ * they repeat).
+ */
+SFUNC void fio_timer_destroy(fio_timer_queue_s *timer_queue);
+
+/* *****************************************************************************
+Queue Inline Helpers
+***************************************************************************** */
+
+/** returns true if the queue appears empty (optimistic, unguarded probe). */
+FIO_IFUNC FIO___TSAN_AVOID bool fio_queue_is_empty(fio_queue_s *q) {
+  return q->head.tasks == q->tail.tasks && q->head.pos == q->tail.pos;
+}
+
+/** Initializes a fio_queue_s object. */
+FIO_IFUNC void fio_queue_init(fio_queue_s *q) {
+  *q = (fio_queue_s)FIO_QUEUE_STATIC_INIT(*q);
+}
+
+/* *****************************************************************************
+Timer Queue Inline Helpers
+***************************************************************************** */
+
+struct fio___timer_event_s {
+  int (*fn)(void *, void *);
+  void *udata1;
+  void *udata2;
+  void (*on_finish)(void *udata1, void *udata2);
+  int64_t due;
+  uint32_t every;
+  int32_t repetitions;
+  struct fio___timer_event_s *next;
+};
+
+/*
+ * Returns the millisecond at which the next event should occur.
+ *
+ * If no timer is due (list is empty), returns the maximum possible value.
+ *
+ * NOTE: unless manually specified, millisecond timers are relative to
+ * `fio_time_milli()`.
+ */
+FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *tq) {
+  int64_t v = (int64_t)((~(uint64_t)0) >> 1);
+  if (!tq)
+    goto missing_tq;
+  if (!tq->next)
+    return v;
+  FIO___LOCK_LOCK(tq->lock);
+  if (tq->next)
+    v = tq->next->due;
+  FIO___LOCK_UNLOCK(tq->lock);
+  return v;
+
+missing_tq:
+  FIO_LOG_ERROR("`fio_timer_next_at` called with a NULL timer queue!");
+  return v;
+}
+
+/* *****************************************************************************
+Queue Implementation
+***************************************************************************** */
+#if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
+
+/* Publication: a task's `fn` is its ready flag (release store, acquire load),
+ * so blocks are zeroed. A new block is published by its link
+ * (`block[0].udata1`, release). Consumers only test `fn` at `tail.pos + 1`
+ * (or the link), never reading the producers' (head) cache line. */
+
+/* Entries per block, including the header (block[0].udata1 == next block) */
+#define FIO___QUEUE_TASKS_PER_BLOCK ((4096 / sizeof(fio_queue_task_s) - 1))
+
+/* task queue leak detection */
+FIO_LEAK_COUNTER_DEF(fio_queue_tasks)
+
+/* Bounded Allocator */
+FIO_STATIC_SAFE_ALLOC_DEF(fio___queue_task_buffer,
+                          fio_queue_task_s,
+                          FIO___QUEUE_TASKS_PER_BLOCK,
+                          ((FIO_QUEUE_RESERVED_TASK_COUNT +
+                            (FIO___QUEUE_TASKS_PER_BLOCK - 1)) /
+                           FIO___QUEUE_TASKS_PER_BLOCK))
+
+/* Returns a zeroed block: a non-NULL `fn` marks a published task. */
+FIO_IFUNC fio_queue_task_s *fio___queue_task_new(void) {
+  fio_queue_task_s *buf = fio___queue_task_buffer_try();
+  size_t attempts = 32;
+  while (!buf && --attempts) {
+    FIO_THREAD_RESCHEDULE();
+    buf = fio___queue_task_buffer_try();
+  }
+#if FIO_QUEUE_DYNAMIC_ALLOC
+  if (!buf) { /* dynamic allocation? */
+    buf = FIO_MEM_REALLOC_(NULL,
+                           0,
+                           sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK,
+                           0);
+  }
+#endif
+  if (buf) {
+    FIO_MEMSET(buf, 0, sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK);
+    FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_tasks);
+  }
+  return buf;
+}
+FIO_IFUNC void fio___queue_task_free(fio_queue_task_s *buf) {
+  if (!buf)
+    return;
+  if (fio___queue_task_buffer_free(buf)) {
+#if FIO_QUEUE_DYNAMIC_ALLOC /* dynamic allocation ? */
+    FIO_MEM_FREE_(buf, sizeof(*buf) * FIO___QUEUE_TASKS_PER_BLOCK);
+#endif
+  }
+  FIO_LEAK_COUNTER_ON_FREE(fio_queue_tasks);
+}
+
+typedef struct {
+  FIO_LIST_NODE node;
+  fio_queue_s *queue;
+  fio_thread_t thread;
+  fio_thread_mutex_t mutex;
+  fio_thread_cond_t cond;
+  size_t workers;
+  volatile unsigned stop;
+} fio___queue_group_s;
+
+/** Destroys a queue and re-initializes it, after freeing any used resources. */
+SFUNC void fio_queue_destroy(fio_queue_s *q) {
+  fio_queue_workers_join(q);
+  fio_lock(q->tail.lock);
+  fio_lock(q->head.lock);
+  fio_lock(q->lock);
+  fio_queue_task_s *tail = q->tail.tasks; /* oldest block, links to head */
+  fio_queue_init(q);                      /* unlocks spinlocks */
+  while (tail) {
+    fio_queue_task_s *next = (fio_queue_task_s *)tail[0].udata1;
+    fio___queue_task_free(tail);
+    tail = next;
+  }
+}
+
+/* Wakes one idle worker per group (a no-op for groups without waiters). Call
+ * with `q->lock` held. */
+FIO_SFUNC void fio___queue_workers_signal(fio_queue_s *q) {
+  if (!q->consumers.next || FIO_LIST_IS_EMPTY(&q->consumers))
+    return;
+  FIO_LIST_EACH(fio___queue_group_s, node, &q->consumers, pos) {
+    if (pos->stop)
+      continue;
+    fio_thread_mutex_lock(&pos->mutex);
+    fio_thread_cond_signal(&pos->cond);
+    fio_thread_mutex_unlock(&pos->mutex);
+  }
+}
+
+int fio_queue_push___(void); /* sublime text marker */
+/** Pushes a task to the queue. Returns -1 on error. */
+SFUNC int fio_queue_push FIO_NOOP(fio_queue_s *q, fio_queue_task_s task) {
+  if (!q || !task.fn)
+    return 0;
+  fio_lock(q->head.lock);
+  fio_queue_task_s *b = q->head.tasks;
+  size_t p = q->head.pos + 1;
+  if (!b || p >= FIO___QUEUE_TASKS_PER_BLOCK) {
+    /* rotate: fill the new block, then publish it (link is the release) */
+    fio_queue_task_s *t = fio___queue_task_new();
+    if (!t)
+      goto no_mem;
+    t[1] = task;
+    if (b)
+      fio_atomic_store(&b[0].udata1, (void *)t);
+    else /* first block ever: the tail can't be in use */
+      fio_atomic_store(&q->tail.tasks, t);
+    q->head.tasks = t;
+    q->head.pos = 1;
+  } else {
+    b[p].udata1 = task.udata1;
+    b[p].udata2 = task.udata2;
+    fio_atomic_store(&b[p].fn, task.fn);
+    q->head.pos = p;
+  }
+  fio_unlock(q->head.lock);
+  {
+    size_t sleepers;
+    fio_atomic_load(sleepers, &q->sleepers); /* see worker_task */
+    if (sleepers) {
+      fio_lock(q->lock);
+      fio___queue_workers_signal(q);
+      fio_unlock(q->lock);
+    }
+  }
+  return 0;
+no_mem:
+  fio_unlock(q->head.lock);
+  FIO_LOG_ERROR("No memory for Queue %p to increase task ring buffer.",
+                (void *)q);
+  return -1;
+}
+
+/** Pops a task from the queue (FIFO). Returns a NULL task on error. */
+FIO_IFUNC fio_queue_task_s fio___queue_pop(fio_queue_s *q, bool spin) {
+  fio_queue_task_s t = {.fn = NULL};
+  fio_queue_task_s *to_free = NULL;
+  fio_queue_task_s *tail;
+  /* no `fio_queue_is_empty` probe: it reads the producers' cache line. An
+   * unguarded `fn` probe could read a block freed by another consumer. */
+  if (spin)
+    fio_lock(q->tail.lock);
+  else if (fio_trylock(q->tail.lock))
+    return t;
+  fio_atomic_load(tail, &q->tail.tasks);
+  if (!tail)
+    goto finish;
+  size_t p = q->tail.pos + 1;
+  if (p >= FIO___QUEUE_TASKS_PER_BLOCK) {
+    /* rotate (if the next block was published) */
+    void *next;
+    fio_atomic_load(next, &tail[0].udata1);
+    if (!next)
+      goto finish;
+    to_free = tail;
+    q->tail.tasks = tail = (fio_queue_task_s *)next;
+    q->tail.pos = 0;
+    p = 1;
+  }
+  fio_atomic_load(t.fn, &tail[p].fn);
+  if (t.fn) {
+    t.udata1 = tail[p].udata1;
+    t.udata2 = tail[p].udata2;
+    q->tail.pos = p;
+  }
+finish:
+  fio_unlock(q->tail.lock);
+  fio___queue_task_free(to_free);
+  return t;
+}
+
+/** Tries to perform a task from the queue. Returns -1 if no task performed. */
+SFUNC int fio_queue_perform_try(fio_queue_s *q) {
+  fio_queue_task_s t = fio___queue_pop(q, 0);
+  if (!t.fn)
+    return -1;
+  t.fn(t.udata1, t.udata2);
+  return 0;
+}
+
+/** Performs a task from the queue. Returns -1 on error (queue empty). */
+SFUNC int fio_queue_perform(fio_queue_s *q) {
+  fio_queue_task_s t = fio___queue_pop(q, 1);
+  if (!t.fn)
+    return -1;
+  t.fn(t.udata1, t.udata2);
+  return 0;
+}
+
+/** Performs all tasks in the queue. */
+SFUNC void fio_queue_perform_all(fio_queue_s *q) {
+  fio_queue_task_s t;
+  while ((t = fio___queue_pop(q, 1)).fn)
+    t.fn(t.udata1, t.udata2);
+}
+
+/* *****************************************************************************
+Queue Consumer Threads
+***************************************************************************** */
+
+FIO_LEAK_COUNTER_DEF(fio___queue_worker_manager)
+FIO_LEAK_COUNTER_DEF(fio___queue_worker)
+
+FIO_SFUNC FIO___TSAN_AVOID void *fio___queue_worker_task(void *g_) {
+  fio___queue_group_s *grp = (fio___queue_group_s *)g_;
+  fio_queue_s *q = grp->queue;
+  FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker);
+  fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_START);
+  while (!grp->stop) {
+    fio_queue_task_s t = fio___queue_pop(q, 1);
+    if (t.fn) {
+      size_t sleepers; /* wake chaining: more work, more workers */
+      fio_atomic_load(sleepers, &q->sleepers);
+      if (sleepers && !fio_queue_is_empty(q))
+        fio_queue_workers_wake(q);
+      t.fn(t.udata1, t.udata2);
+      fio_queue_perform_all(q);
+    }
+    /* idle: spin re-testing before sleeping */
+    for (size_t i = 0; i < 32 && fio_queue_is_empty(q); ++i)
+      FIO_THREAD_YIELD();
+    if (!fio_queue_is_empty(q))
+      continue;
+    fio_thread_mutex_lock(&grp->mutex);
+    /* Lost wakeup protection: count this sleeper (atomic RMW), then probe. A
+     * pusher publishes, unlocks the head (atomic RMW), then reads `sleepers`.
+     * Either the probe sees the push, or the pusher sees a non-zero count and
+     * signals under the group mutex (held until we wait). Pushes never clear
+     * the count, so a busy worker can't consume an idle worker's request. */
+    fio_atomic_add(&q->sleepers, 1);
+    if (!grp->stop && fio_queue_is_empty(q))
+      fio_thread_cond_wait(&grp->cond, &grp->mutex);
+    fio_atomic_sub(&q->sleepers, 1);
+    fio_thread_mutex_unlock(&grp->mutex);
+  }
+  fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_END);
+  FIO_LEAK_COUNTER_ON_FREE(fio___queue_worker);
+  return NULL;
+}
+FIO_SFUNC void *fio___queue_worker_manager(void *g_) {
+  fio_thread_t threads_buf[256] = {0};
+  const fio_thread_t not_a_thread = {0};
+  FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker_manager);
+  fio___queue_group_s grp = *(fio___queue_group_s *)g_;
+  grp.thread = fio_thread_current();
+  FIO_LIST_PUSH(&grp.queue->consumers, &grp.node);
+  grp.stop = 0;
+  fio_thread_t *threads = threads_buf;
+  fio_thread_mutex_init(&grp.mutex);
+  fio_thread_cond_init(&grp.cond);
+  for (size_t i = 0; i < grp.workers; ++i) {
+    if (fio_thread_create(threads + i,
+                          fio___queue_worker_task,
+                          (void *)&grp)) {
+      FIO_LOG_ERROR("(%d) Failed to spawn thread", fio_getpid());
+      threads[i] = not_a_thread;
+      --grp.workers;
+      --i;
+    }
+  }
+  fio_atomic_and(&((fio___queue_group_s *)g_)->stop, 0);
+  /* from this point on, g_ is invalid! */
+  for (size_t i = 0; i < grp.workers; ++i) {
+    if (!FIO_MEMCMP(threads + i, &not_a_thread, sizeof(not_a_thread)))
+      continue;
+    fio_thread_join(threads + i);
+  }
+  fio_queue_perform_all(grp.queue);
+
+  fio_lock(grp.queue->lock);
+  FIO_LIST_REMOVE(&grp.node);
+  if (!(grp.stop & 2)) {
+    fio_unlock(grp.queue->lock);
+    fio_thread_cond_destroy(&grp.cond);
+    fio_thread_mutex_destroy(&grp.mutex);
+    fio_thread_detach(&grp.thread);
+  } else {
+    fio_atomic_or(&grp.stop, 1);
+    fio_atomic_and(&grp.stop, 1);
+    fio_unlock(grp.queue->lock);
+    unsigned stop;
+    do {
+      /* The joiner releases this stack frame by clearing the handshake. */
+      fio_atomic_load(stop, &grp.stop);
+      if (stop & 1)
+        FIO_THREAD_RESCHEDULE();
+    } while (stop & 1);
+  }
+  FIO_LEAK_COUNTER_ON_FREE(fio___queue_worker_manager);
+  return NULL;
+}
+
+SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t workers) {
+  if (!q)
+    return -1;
+  while (workers > 255) {
+    if (fio_queue_workers_add(q, 128))
+      return -1;
+    if (fio_queue_workers_add(q, 128))
+      return -1;
+    workers -= 256;
+  }
+  if (!workers)
+    return 0;
+  fio_lock(q->lock);
+  if (!q->consumers.next || !q->consumers.prev) {
+    q->consumers = FIO_LIST_INIT(q->consumers);
+  }
+  fio___queue_group_s grp = {.queue = q, .workers = workers, .stop = 1};
+  if (fio_thread_create(&grp.thread, fio___queue_worker_manager, &grp)) {
+    fio_unlock(q->lock);
+    return -1;
+  }
+  unsigned stop;
+  while (true) {
+    /* Acquire the manager's copy before releasing this stack argument. */
+    fio_atomic_load(stop, &grp.stop);
+    if (!stop)
+      break;
+    FIO_THREAD_RESCHEDULE();
+  }
+  fio_unlock(q->lock);
+  return 0;
+}
+
+SFUNC FIO___TSAN_AVOID size_t fio_queue_workers_stop(fio_queue_s *q) {
+  if (!q)
+    return 0;
+  size_t count = 0;
+  fio_lock(q->lock);
+  if (q->consumers.next) {
+    FIO_LIST_EACH(fio___queue_group_s, node, &q->consumers, pos) {
+      pos->stop |= 1;
+      fio_thread_mutex_lock(&pos->mutex);
+      fio_thread_cond_broadcast(&pos->cond);
+      fio_thread_mutex_unlock(&pos->mutex);
+      ++count;
+    }
+  }
+  fio_unlock(q->lock);
+  return count;
+}
+
+/** Wakes a worker per group (woken workers wake others while tasks remain). */
+SFUNC void fio_queue_workers_wake(fio_queue_s *q) {
+  if (!q)
+    return;
+  fio_lock(q->lock);
+  fio___queue_workers_signal(q);
+  fio_unlock(q->lock);
+}
+
+/** Signals all worker threads to stop, waiting for them to complete. */
+SFUNC void fio_queue_workers_join(fio_queue_s *q) {
+  if (!q)
+    return;
+  uint8_t had_workers = !!fio_queue_workers_stop(q);
+  fio_lock(q->lock);
+  while (q->consumers.next && q->consumers.next != &q->consumers) {
+    fio___queue_group_s *pos =
+        FIO_PTR_FROM_FIELD(fio___queue_group_s, node, q->consumers.next);
+    fio_atomic_or(&pos->stop, 3);
+    fio_unlock(q->lock);
+    had_workers = 1;
+    unsigned stop;
+    do {
+      /* Acquire the manager's retirement before destroying its wait state. */
+      fio_atomic_load(stop, &pos->stop);
+      if (stop & 2)
+        FIO_THREAD_RESCHEDULE();
+    } while (stop & 2);
+    fio_thread_cond_destroy(&pos->cond);
+    fio_thread_mutex_destroy(&pos->mutex);
+    fio_thread_t thr = pos->thread;
+    fio_atomic_and(&pos->stop, 0); /* releases manager: pos is invalid now */
+    fio_thread_join(&thr);
+    fio_lock(q->lock);
+  }
+  fio_unlock(q->lock);
+  if (had_workers) /* a queue with worker threads is emptied on `join` */
+    fio_queue_perform_all(q);
+}
+
+/* *****************************************************************************
+Timer Queue Implementation
+***************************************************************************** */
+FIO_LEAK_COUNTER_DEF(fio___timer_event_s)
+
+FIO_IFUNC void fio___timer_insert(fio___timer_event_s **pos,
+                                  fio___timer_event_s *e) {
+  while (*pos && e->due >= (*pos)->due)
+    pos = &((*pos)->next);
+  e->next = *pos;
+  *pos = e;
+}
+
+FIO_IFUNC fio___timer_event_s *fio___timer_pop(fio___timer_event_s **pos,
+                                               int64_t due) {
+  if (!*pos || (*pos)->due > due)
+    return NULL;
+  fio___timer_event_s *t = *pos;
+  *pos = t->next;
+  return t;
+}
+
+FIO_IFUNC fio___timer_event_s *fio___timer_event_new(
+    fio_timer_schedule_args_s args) {
+  fio___timer_event_s *t = NULL;
+  t = (fio___timer_event_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*t), 0);
+  if (!t)
+    goto init_error;
+  FIO_LEAK_COUNTER_ON_ALLOC(fio___timer_event_s);
+  args.repetitions += !args.repetitions;
+  *t = (fio___timer_event_s){
+      .fn = args.fn,
+      .udata1 = args.udata1,
+      .udata2 = args.udata2,
+      .on_finish = args.on_finish,
+      .due = args.start_at + args.every,
+      .every = args.every,
+      .repetitions = args.repetitions,
+  };
+  return t;
+init_error:
+  if (args.on_finish)
+    args.on_finish(args.udata1, args.udata2);
+  return NULL;
+}
+
+FIO_IFUNC void fio___timer_event_free(fio_timer_queue_s *tq,
+                                      fio___timer_event_s *t) {
+  if (!t)
+    return;
+  if (tq && (t->repetitions < 0 || fio_atomic_sub_fetch(&t->repetitions, 1))) {
+    FIO___LOCK_LOCK(tq->lock);
+    fio___timer_insert(&tq->next, t);
+    FIO___LOCK_UNLOCK(tq->lock);
+    return;
+  }
+  if (t->on_finish)
+    t->on_finish(t->udata1, t->udata2);
+  FIO_LEAK_COUNTER_ON_FREE(fio___timer_event_s);
+  FIO_MEM_FREE_(t, sizeof(*t));
+}
+
+FIO_SFUNC void fio___timer_perform(void *timer_, void *t_) {
+  fio_timer_queue_s *tq = (fio_timer_queue_s *)timer_;
+  fio___timer_event_s *t = (fio___timer_event_s *)t_;
+  if (t->fn(t->udata1, t->udata2))
+    tq = NULL;
+  t->due += t->every;
+  fio___timer_event_free(tq, t);
+}
+
+/** Pushes due events from the timer queue to an event queue. */
+SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
+                                  fio_timer_queue_s *timer,
+                                  int64_t start_at) {
+  size_t r = 0;
+  if (!start_at)
+    start_at = fio_time_milli();
+  if (FIO___LOCK_TRYLOCK(timer->lock))
+    return 0;
+  fio___timer_event_s *t;
+  while ((t = fio___timer_pop(&timer->next, start_at))) {
+    if (FIO_UNLIKELY(fio_queue_push(queue,
+                                    .fn = fio___timer_perform,
+                                    .udata1 = timer,
+                                    .udata2 = t))) {
+      /* No memory to queue it: keep the (still due) event scheduled and
+       * retry on the next call - never drop it (or its on_finish). */
+      fio___timer_insert(&timer->next, t);
+      break;
+    }
+    ++r;
+  }
+  FIO___LOCK_UNLOCK(timer->lock);
+  return r;
+}
+
+void fio_timer_schedule___(void); /* IDE marker */
+/** Adds a time-bound event to the timer queue. */
+SFUNC void fio_timer_schedule FIO_NOOP(fio_timer_queue_s *timer,
+                                       fio_timer_schedule_args_s args) {
+  fio___timer_event_s *t = NULL;
+  if (!timer || !args.fn || !args.every)
+    goto no_timer_queue;
+  if (!args.start_at)
+    args.start_at = fio_time_milli();
+  t = fio___timer_event_new(args);
+  if (!t)
+    return;
+  FIO___LOCK_LOCK(timer->lock);
+  fio___timer_insert(&timer->next, t);
+  FIO___LOCK_UNLOCK(timer->lock);
+  return;
+no_timer_queue:
+  if (args.on_finish)
+    args.on_finish(args.udata1, args.udata2);
+  FIO_LOG_ERROR("fio_timer_schedule called with illegal arguments.");
+}
+
+/**
+ * Clears any waiting timer bound tasks.
+ *
+ * NOTE:
+ *
+ * The timer queue must NEVER be freed when there's a chance that timer tasks
+ * are waiting to be performed in a `fio_queue_s`.
+ *
+ * This is due to the fact that the tasks may try to reschedule themselves (if
+ * they repeat).
+ */
+SFUNC void fio_timer_destroy(fio_timer_queue_s *tq) {
+  if (!tq)
+    return;
+  fio___timer_event_s *next = NULL;
+  FIO___LOCK_LOCK(tq->lock);
+  next = tq->next;
+  tq->next = NULL;
+  FIO___LOCK_UNLOCK(tq->lock);
+  FIO___LOCK_DESTROY(tq->lock);
+  while (next) {
+    fio___timer_event_s *tmp = next;
+    next = next->next;
+    fio___timer_event_free(NULL, tmp);
+  }
+}
+/* *****************************************************************************
+Queue/Timer Cleanup
+***************************************************************************** */
+#endif /* FIO_EXTERN_COMPLETE */
+#undef FIO_QUEUE
+#endif /* FIO_QUEUE */
 /* ************************************************************************* */
 #if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
 #define FIO___DEV___           /* Development inclusion - ignore line */
@@ -40680,857 +41899,6 @@ Cleanup
 #define H___FIO_POLL___H
 #undef FIO_POLL
 #endif /* FIO_POLL */
-/* ************************************************************************* */
-#if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
-#define FIO___DEV___           /* Development inclusion - ignore line */
-#define FIO_QUEUE              /* Development inclusion - ignore line */
-#include "./include.h"         /* Development inclusion - ignore line */
-#endif                         /* Development inclusion - ignore line */
-/* *****************************************************************************
-
-
-
-
-                                Task / Timer Queues
-                                (Event Loop Engine)
-
-
-
-Copyright and License: see header file (000 copyright.h) or top of file
-***************************************************************************** */
-#if defined(FIO_QUEUE) && !defined(H___FIO_QUEUE___H)
-#define H___FIO_QUEUE___H
-
-/* *****************************************************************************
-Queue Type(s)
-***************************************************************************** */
-
-/* Note: FIO_QUEUE_TASKS_PER_ALLOC can't be more than 65535 */
-#ifndef FIO_QUEUE_TASKS_PER_ALLOC
-#if UINTPTR_MAX <= 0xFFFFFFFF
-/* a task ring chunk (12 + 338 * 12 = 4068 bytes) fits a 4 KiB page */
-#define FIO_QUEUE_TASKS_PER_ALLOC 338
-#else
-/* a task ring chunk (16 + 168 * 24 = 4048 bytes) fits a 4 KiB page */
-#define FIO_QUEUE_TASKS_PER_ALLOC 168
-#endif
-#endif
-
-/** Task information */
-typedef struct {
-  /** The function to call */
-  void (*fn)(void *, void *);
-  /** User opaque data */
-  void *udata1;
-  /** User opaque data */
-  void *udata2;
-} fio_queue_task_s;
-
-/* internal use */
-typedef struct fio___task_ring_s {
-  uint16_t r;   /* reader position */
-  uint16_t w;   /* writer position */
-  uint16_t dir; /* direction */
-  struct fio___task_ring_s *next;
-  fio_queue_task_s buf[FIO_QUEUE_TASKS_PER_ALLOC];
-} fio___task_ring_s;
-
-/** The queue object - should be considered opaque (or, at least, read only). */
-typedef struct {
-  /** task read pointer. */
-  fio___task_ring_s *r;
-  /** task write pointer. */
-  fio___task_ring_s *w;
-  /** the number of tasks waiting to be performed. */
-  uint32_t count;
-  /** global queue lock. */
-  FIO___LOCK_TYPE lock;
-  /** linked lists of consumer threads. */
-  FIO_LIST_NODE consumers;
-  /** main ring buffer associated with the queue. */
-  fio___task_ring_s mem;
-} fio_queue_s;
-
-typedef struct {
-  FIO_LIST_NODE node;
-  fio_queue_s *queue;
-  fio_thread_t thread;
-  fio_thread_mutex_t mutex;
-  fio_thread_cond_t cond;
-  size_t workers;
-  /** number of workers waiting (or about to wait) on `cond`. */
-  size_t sleeping;
-  volatile unsigned stop;
-} fio___thread_group_s;
-
-/* *****************************************************************************
-Queue API
-***************************************************************************** */
-
-#if FIO_USE_THREAD_MUTEX_TMP
-/** May be used to initialize global, static memory, queues. */
-#define FIO_QUEUE_STATIC_INIT(queue)                                           \
-  {                                                                            \
-    .r = &(queue).mem, .w = &(queue).mem,                                      \
-    .lock = (fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT,                         \
-    .consumers = FIO_LIST_INIT((queue).consumers),                             \
-  }
-#else
-/** May be used to initialize global, static memory, queues. */
-#define FIO_QUEUE_STATIC_INIT(queue)                                           \
-  {                                                                            \
-    .r = &(queue).mem, .w = &(queue).mem, .lock = FIO_LOCK_INIT,               \
-    .consumers = FIO_LIST_INIT((queue).consumers),                             \
-  }
-#endif
-
-/** Initializes a fio_queue_s object. */
-FIO_IFUNC void fio_queue_init(fio_queue_s *q);
-
-/** Destroys a queue and re-initializes it, after freeing any used resources. */
-SFUNC void fio_queue_destroy(fio_queue_s *q);
-
-/** Creates a new queue object (allocated on the heap). */
-SFUNC fio_queue_s *fio_queue_new(void);
-
-/** Frees a queue object after calling fio_queue_destroy. */
-SFUNC void fio_queue_free(fio_queue_s *q);
-
-/** Pushes a task to the queue. Returns -1 on error. */
-SFUNC int fio_queue_push(fio_queue_s *q, fio_queue_task_s task);
-
-/**
- * Pushes a task to the queue, offering named arguments for the task.
- * Returns -1 on error.
- */
-#define fio_queue_push(q, ...)                                                 \
-  fio_queue_push((q), (fio_queue_task_s){__VA_ARGS__})
-
-/** Pushes a task to the head of the queue. Returns -1 on error (no memory). */
-SFUNC int fio_queue_push_urgent(fio_queue_s *q, fio_queue_task_s task);
-
-/**
- * Pushes a task to the queue, offering named arguments for the task.
- * Returns -1 on error.
- */
-#define fio_queue_push_urgent(q, ...)                                          \
-  fio_queue_push_urgent((q), (fio_queue_task_s){__VA_ARGS__})
-
-/** Pops a task from the queue (FIFO). Returns a NULL task on error. */
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q);
-
-/** Performs a task from the queue. Returns -1 on error (queue empty). */
-SFUNC int fio_queue_perform(fio_queue_s *q);
-
-/** Performs all tasks in the queue. */
-SFUNC void fio_queue_perform_all(fio_queue_s *q);
-
-/** returns the number of tasks in the queue. */
-FIO_IFUNC uint32_t fio_queue_count(fio_queue_s *q);
-
-/** Adds worker / consumer threads to perform the jobs in the queue. */
-SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t count);
-
-/**
- * Signals all worker threads to stop performing tasks and terminate.
- *
- * Returns the number of worker groups signaled. Does NOT wait and does NOT
- * promise that pending tasks are performed.
- */
-SFUNC size_t fio_queue_workers_stop(fio_queue_s *q);
-
-/**
- * Signals all worker threads to stop, waiting for them to complete.
- *
- * If the queue had workers, pending tasks are performed before returning.
- */
-SFUNC void fio_queue_workers_join(fio_queue_s *q);
-
-/** Signals all worker threads to go back to work (new tasks added). */
-SFUNC void fio_queue_workers_wake(fio_queue_s *q);
-
-/* *****************************************************************************
-Timer Queue Types and API
-***************************************************************************** */
-
-typedef struct fio___timer_event_s fio___timer_event_s;
-
-typedef struct {
-  fio___timer_event_s *next;
-  FIO___LOCK_TYPE lock;
-} fio_timer_queue_s;
-
-#if FIO_USE_THREAD_MUTEX_TMP
-#define FIO_TIMER_QUEUE_INIT                                                   \
-  { .lock = ((fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT) }
-#else
-#define FIO_TIMER_QUEUE_INIT                                                   \
-  { .lock = FIO_LOCK_INIT }
-#endif
-
-typedef struct {
-  /** The timer function. If it returns a non-zero value, the timer stops. */
-  int (*fn)(void *, void *);
-  /** Opaque user data. */
-  void *udata1;
-  /** Opaque user data. */
-  void *udata2;
-  /** Called when the timer is done (finished). */
-  void (*on_finish)(void *, void *);
-  /** Timer interval, in milliseconds. */
-  uint32_t every;
-  /** The number of times the timer should be performed. -1 == infinity. */
-  int32_t repetitions;
-  /** Millisecond at which to start. If missing, filled automatically. */
-  int64_t start_at;
-} fio_timer_schedule_args_s;
-
-/** Adds a time-bound event to the timer queue. */
-SFUNC void fio_timer_schedule(fio_timer_queue_s *timer_queue,
-                              fio_timer_schedule_args_s args);
-
-/** A MACRO allowing named arguments to be used. See fio_timer_schedule_args_s.
- */
-#define fio_timer_schedule(timer_queue, ...)                                   \
-  fio_timer_schedule((timer_queue), (fio_timer_schedule_args_s){__VA_ARGS__})
-
-/** Pushes due events from the timer queue to an event queue. */
-SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
-                                  fio_timer_queue_s *timer_queue,
-                                  int64_t now_in_milliseconds);
-
-/*
- * Returns the millisecond at which the next event should occur.
- *
- * If no timer is due (list is empty), returns the maximum possible value.
- *
- * NOTE: unless manually specified, millisecond timers are relative to
- * `fio_time_milli()`.
- */
-FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *timer_queue);
-
-/**
- * Clears any waiting timer bound tasks.
- *
- * NOTE:
- *
- * The timer queue must NEVER be freed when there's a chance that timer tasks
- * are waiting to be performed in a `fio_queue_s`.
- *
- * This is due to the fact that the tasks may try to reschedule themselves (if
- * they repeat).
- */
-SFUNC void fio_timer_destroy(fio_timer_queue_s *timer_queue);
-
-/* *****************************************************************************
-Queue Inline Helpers
-***************************************************************************** */
-
-/** returns the number of tasks in the queue. */
-FIO_IFUNC FIO___TSAN_AVOID uint32_t fio_queue_count(fio_queue_s *q) {
-  return q->count;
-}
-
-/** Initializes a fio_queue_s object. */
-FIO_IFUNC void fio_queue_init(fio_queue_s *q) {
-  /* do this manually, we don't want to reset a whole page */
-  q->r = &q->mem;
-  q->w = &q->mem;
-  q->count = 0;
-  q->consumers = FIO_LIST_INIT(q->consumers);
-  q->lock = FIO___LOCK_INIT;
-  q->mem.next = NULL;
-  q->mem.r = q->mem.w = q->mem.dir = 0;
-}
-
-/* *****************************************************************************
-Timer Queue Inline Helpers
-***************************************************************************** */
-
-struct fio___timer_event_s {
-  int (*fn)(void *, void *);
-  void *udata1;
-  void *udata2;
-  void (*on_finish)(void *udata1, void *udata2);
-  int64_t due;
-  uint32_t every;
-  int32_t repetitions;
-  struct fio___timer_event_s *next;
-};
-
-/*
- * Returns the millisecond at which the next event should occur.
- *
- * If no timer is due (list is empty), returns the maximum possible value.
- *
- * NOTE: unless manually specified, millisecond timers are relative to
- * `fio_time_milli()`.
- */
-FIO_IFUNC int64_t fio_timer_next_at(fio_timer_queue_s *tq) {
-  int64_t v = (int64_t)((~(uint64_t)0) >> 1);
-  if (!tq)
-    goto missing_tq;
-  if (!tq->next)
-    return v;
-  FIO___LOCK_LOCK(tq->lock);
-  if (tq->next)
-    v = tq->next->due;
-  FIO___LOCK_UNLOCK(tq->lock);
-  return v;
-
-missing_tq:
-  FIO_LOG_ERROR("`fio_timer_next_at` called with a NULL timer queue!");
-  return v;
-}
-
-/* *****************************************************************************
-Queue Implementation
-***************************************************************************** */
-#if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
-
-/* task queue leak detection */
-FIO_LEAK_COUNTER_DEF(fio_queue)
-FIO_LEAK_COUNTER_DEF(fio_queue_task_rings)
-/** Destroys a queue and re-initializes it, after freeing any used resources. */
-SFUNC void fio_queue_destroy(fio_queue_s *q) {
-  fio_queue_workers_join(q);
-  FIO___LOCK_LOCK(q->lock);
-  while (q->r) {
-    fio___task_ring_s *tmp = q->r;
-    q->r = q->r->next;
-    if (tmp == &q->mem)
-      continue;
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-    FIO_MEM_FREE_(tmp, sizeof(*tmp));
-  }
-  FIO___LOCK_UNLOCK(q->lock);
-  FIO___LOCK_DESTROY(q->lock);
-  fio_queue_init(q);
-}
-
-/** Creates a new queue object (allocated on the heap). */
-SFUNC fio_queue_s *fio_queue_new(void) {
-  fio_queue_s *q = (fio_queue_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*q), 0);
-  if (!q)
-    return NULL;
-  fio_queue_init(q);
-  FIO_LEAK_COUNTER_ON_ALLOC(fio_queue);
-  return q;
-}
-
-/** Frees a queue object after calling fio_queue_destroy. */
-SFUNC void fio_queue_free(fio_queue_s *q) {
-  fio_queue_destroy(q);
-  if (q) {
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue);
-    FIO_MEM_FREE_(q, sizeof(*q));
-  }
-}
-
-FIO_IFUNC int fio___task_ring_push(fio___task_ring_s *r,
-                                   fio_queue_task_s task) {
-  if (r->dir && r->r == r->w)
-    return -1;
-  r->buf[r->w] = task;
-  ++(r->w);
-  if (r->w == FIO_QUEUE_TASKS_PER_ALLOC) {
-    r->w = 0;
-    r->dir = ~r->dir;
-  }
-  return 0;
-}
-
-FIO_IFUNC int fio___task_ring_unpop(fio___task_ring_s *r,
-                                    fio_queue_task_s task) {
-  if (r->dir && r->r == r->w)
-    return -1;
-  if (!r->r) {
-    r->r = FIO_QUEUE_TASKS_PER_ALLOC;
-    r->dir = ~r->dir;
-  }
-  --r->r;
-  r->buf[r->r] = task;
-  return 0;
-}
-
-FIO_IFUNC fio_queue_task_s fio___task_ring_pop(fio___task_ring_s *r) {
-  fio_queue_task_s t = {.fn = NULL};
-  if (!r->dir && r->r == r->w) {
-    return t;
-  }
-  t = r->buf[r->r];
-  r->buf[r->r] = (fio_queue_task_s){.fn = NULL};
-  ++r->r;
-  if (r->r == FIO_QUEUE_TASKS_PER_ALLOC) {
-    r->r = 0;
-    r->dir = ~r->dir;
-  }
-  return t;
-}
-
-/* Wakes one idle worker per active worker group. Call with `q->lock` held,
- * after `q->count` was incremented.
- *
- * Lost wakeup protection: a worker increments `sleeping` and then reads
- * `q->count`, both while holding the group mutex, and keeps holding the mutex
- * until `cond_wait` releases it. A pusher increments `q->count` and then reads
- * `sleeping`. All are sequentially consistent atomics, so either the worker
- * sees the task (and doesn't wait) or the pusher sees the sleeper (and signals
- * under the mutex, which it can only acquire once the worker is waiting).
- * Groups without sleepers are skipped, avoiding the mutex on busy queues. */
-FIO_SFUNC void fio___queue_workers_signal(fio_queue_s *q) {
-  if (!q->consumers.next || FIO_LIST_IS_EMPTY(&q->consumers))
-    return;
-  FIO_LIST_EACH(fio___thread_group_s, node, &q->consumers, pos) {
-    size_t sleeping;
-    /* Pair with the worker's admission before its final count check. */
-    fio_atomic_load(sleeping, &pos->sleeping);
-    if (pos->stop || !sleeping)
-      continue;
-    fio_thread_mutex_lock(&pos->mutex);
-    fio_thread_cond_signal(&pos->cond);
-    fio_thread_mutex_unlock(&pos->mutex);
-  }
-}
-
-int fio_queue_push___(void); /* sublime text marker */
-/** Pushes a task to the queue. Returns -1 on error. */
-SFUNC int fio_queue_push FIO_NOOP(fio_queue_s *q, fio_queue_task_s task) {
-  if (!task.fn)
-    return 0;
-  FIO___LOCK_LOCK(q->lock);
-  if (fio___task_ring_push(q->w, task)) {
-    if (q->w != &q->mem && q->mem.next == NULL) {
-      q->w->next = &q->mem;
-      q->mem.w = q->mem.r = q->mem.dir = 0;
-    } else {
-      void *tmp = (fio___task_ring_s *)
-          FIO_MEM_REALLOC_(NULL, 0, sizeof(*q->w->next), 0);
-      if (!tmp)
-        goto no_mem;
-      FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_task_rings);
-      q->w->next = (fio___task_ring_s *)tmp;
-      if (!FIO_MEM_REALLOC_IS_SAFE_) {
-        q->w->next->r = q->w->next->w = q->w->next->dir = 0;
-
-        q->w->next->next = NULL;
-      }
-    }
-    q->w = q->w->next;
-    fio___task_ring_push(q->w, task);
-  }
-  fio_atomic_add(&q->count, 1);
-  fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
-  return 0;
-no_mem:
-  FIO___LOCK_UNLOCK(q->lock);
-  FIO_LOG_ERROR("No memory for Queue %p to increase task ring buffer.",
-                (void *)q);
-  return -1;
-}
-
-int fio_queue_push_urgent___(void); /* IDE marker */
-/** Pushes a task to the head of the queue. Returns -1 on error (no memory). */
-SFUNC int fio_queue_push_urgent FIO_NOOP(fio_queue_s *q,
-                                         fio_queue_task_s task) {
-  if (!task.fn)
-    return 0;
-  FIO___LOCK_LOCK(q->lock);
-  if (fio___task_ring_unpop(q->r, task)) {
-    /* such a shame... but we must allocate a while task block for one task */
-    fio___task_ring_s *tmp =
-        (fio___task_ring_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*q->w->next), 0);
-    if (!tmp)
-      goto no_mem;
-    FIO_LEAK_COUNTER_ON_ALLOC(fio_queue_task_rings);
-    tmp->next = q->r;
-    q->r = tmp;
-    tmp->w = 1;
-    tmp->dir = tmp->r = 0;
-    tmp->buf[0] = task;
-  }
-  fio_atomic_add(&q->count, 1);
-  fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
-  return 0;
-no_mem:
-  FIO___LOCK_UNLOCK(q->lock);
-  FIO_LOG_ERROR("No memory for Queue %p to increase task ring buffer.",
-                (void *)q);
-  return -1;
-}
-
-/** Pops a task from the queue (FIFO). Returns a NULL task on error. */
-SFUNC fio_queue_task_s fio_queue_pop(fio_queue_s *q) {
-  fio_queue_task_s t = {.fn = NULL};
-  fio___task_ring_s *to_free = NULL;
-  fio___task_ring_s *to_free_tst = NULL;
-  if (!fio_queue_count(q))
-    return t;
-  FIO___LOCK_LOCK(q->lock);
-  if (!q->count)
-    goto finish;
-  if (!(t = fio___task_ring_pop(q->r)).fn) {
-    to_free = q->r;
-    q->r = to_free->next;
-    to_free->next = NULL;
-    t = fio___task_ring_pop(q->r);
-  }
-  if (t.fn && !(fio_atomic_sub_fetch(&q->count, 1)) && q->r != &q->mem) {
-    if (to_free && to_free != &q->mem) { // edge case
-      FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-      FIO_MEM_FREE_(to_free, sizeof(*to_free));
-    }
-    to_free = q->r;
-    q->r = q->w = &q->mem;
-    q->mem.w = q->mem.r = q->mem.dir = 0;
-  }
-  to_free_tst = &q->mem;
-finish:
-  FIO___LOCK_UNLOCK(q->lock);
-  if (to_free && to_free != to_free_tst) {
-    FIO_LEAK_COUNTER_ON_FREE(fio_queue_task_rings);
-    FIO_MEM_FREE_(to_free, sizeof(*to_free));
-  }
-  return t;
-}
-
-/** Performs a task from the queue. Returns -1 on error (queue empty). */
-SFUNC int fio_queue_perform(fio_queue_s *q) {
-  fio_queue_task_s t = fio_queue_pop(q);
-  if (!t.fn)
-    return -1;
-  t.fn(t.udata1, t.udata2);
-  return 0;
-}
-
-/** Performs all tasks in the queue. */
-SFUNC void fio_queue_perform_all(fio_queue_s *q) {
-  fio_queue_task_s t;
-  while ((t = fio_queue_pop(q)).fn)
-    t.fn(t.udata1, t.udata2);
-}
-
-/* *****************************************************************************
-Queue Consumer Threads
-***************************************************************************** */
-
-FIO_LEAK_COUNTER_DEF(fio___queue_worker_manager)
-FIO_LEAK_COUNTER_DEF(fio___queue_worker)
-
-FIO_SFUNC void *fio___queue_worker_task(void *g_) {
-  fio___thread_group_s *grp = (fio___thread_group_s *)g_;
-  FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker);
-  fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_START);
-  while (!grp->stop) {
-    fio_queue_perform_all(grp->queue);
-    fio_thread_mutex_lock(&grp->mutex);
-    /* announce, then re-check - see `fio___queue_workers_signal` */
-    fio_atomic_add(&grp->sleeping, 1);
-    uint32_t count;
-    /* Order this check with the pusher's count/sleeper handshake. */
-    fio_atomic_load(count, &grp->queue->count);
-    if (!grp->stop && !count)
-      fio_thread_cond_wait(&grp->cond, &grp->mutex);
-    fio_atomic_sub(&grp->sleeping, 1);
-    fio_thread_mutex_unlock(&grp->mutex);
-    fio_queue_perform_all(grp->queue);
-  }
-  fio_state_callback_force(FIO_CALL_ON_WORKER_THREAD_END);
-  FIO_LEAK_COUNTER_ON_FREE(fio___queue_worker);
-  return NULL;
-}
-FIO_SFUNC void *fio___queue_worker_manager(void *g_) {
-  fio_thread_t threads_buf[256] = {0};
-  const fio_thread_t not_a_thread = {0};
-  FIO_LEAK_COUNTER_ON_ALLOC(fio___queue_worker_manager);
-  fio___thread_group_s grp = *(fio___thread_group_s *)g_;
-  grp.thread = fio_thread_current();
-  FIO_LIST_PUSH(&grp.queue->consumers, &grp.node);
-  grp.stop = 0;
-  fio_thread_t *threads = threads_buf;
-  fio_thread_mutex_init(&grp.mutex);
-  fio_thread_cond_init(&grp.cond);
-  for (size_t i = 0; i < grp.workers; ++i) {
-    if (fio_thread_create(threads + i, fio___queue_worker_task, (void *)&grp)) {
-      FIO_LOG_ERROR("(%d) Failed to spawn thread", fio_getpid());
-      threads[i] = not_a_thread;
-      --grp.workers;
-      --i;
-    }
-  }
-  fio_atomic_and(&((fio___thread_group_s *)g_)->stop, 0);
-  /* from this point on, g_ is invalid! */
-  for (size_t i = 0; i < grp.workers; ++i) {
-    if (!FIO_MEMCMP(threads + i, &not_a_thread, sizeof(not_a_thread)))
-      continue;
-    fio_thread_join(threads + i);
-  }
-  fio_queue_perform_all(grp.queue);
-  FIO___LOCK_LOCK(grp.queue->lock);
-  FIO_LIST_REMOVE(&grp.node);
-  if (!(grp.stop & 2)) {
-    FIO___LOCK_UNLOCK(grp.queue->lock);
-    fio_thread_cond_destroy(&grp.cond);
-    fio_thread_mutex_destroy(&grp.mutex);
-    fio_thread_detach(&grp.thread);
-  } else {
-    fio_atomic_or(&grp.stop, 1);
-    fio_atomic_and(&grp.stop, 1);
-    FIO___LOCK_UNLOCK(grp.queue->lock);
-    unsigned stop;
-    do {
-      /* The joiner releases this stack frame by clearing the handshake. */
-      fio_atomic_load(stop, &grp.stop);
-      if (stop & 1)
-        FIO_THREAD_RESCHEDULE();
-    } while (stop & 1);
-  }
-  FIO_LEAK_COUNTER_ON_FREE(fio___queue_worker_manager);
-  return NULL;
-}
-
-SFUNC int fio_queue_workers_add(fio_queue_s *q, size_t workers) {
-  if (!q)
-    return -1;
-  while (workers > 255) {
-    if (fio_queue_workers_add(q, 128))
-      return -1;
-    if (fio_queue_workers_add(q, 128))
-      return -1;
-    workers -= 256;
-  }
-  if (!workers)
-    return 0;
-  FIO___LOCK_LOCK(q->lock);
-  if (!q->consumers.next || !q->consumers.prev) {
-    q->consumers = FIO_LIST_INIT(q->consumers);
-  }
-  fio___thread_group_s grp = {.queue = q, .workers = workers, .stop = 1};
-  if (fio_thread_create(&grp.thread, fio___queue_worker_manager, &grp)) {
-    FIO___LOCK_UNLOCK(q->lock);
-    return -1;
-  }
-  unsigned stop;
-  while (true) {
-    /* Acquire the manager's copy before releasing this stack argument. */
-    fio_atomic_load(stop, &grp.stop);
-    if (!stop)
-      break;
-    FIO_THREAD_RESCHEDULE();
-  }
-  FIO___LOCK_UNLOCK(q->lock);
-  return 0;
-}
-
-SFUNC size_t fio_queue_workers_stop(fio_queue_s *q) {
-  if (!q)
-    return 0;
-  size_t count = 0;
-  FIO___LOCK_LOCK(q->lock); /* consumers list is only read under the lock */
-  FIO_LIST_EACH(fio___thread_group_s, node, &q->consumers, pos) {
-    pos->stop |= 1;
-    fio_thread_mutex_lock(&pos->mutex);
-    fio_thread_cond_broadcast(&pos->cond);
-    fio_thread_mutex_unlock(&pos->mutex);
-    ++count;
-  }
-  FIO___LOCK_UNLOCK(q->lock);
-  return count;
-}
-
-/** Signals all worker threads to go back to work (new tasks added). */
-SFUNC void fio_queue_workers_wake(fio_queue_s *q) {
-  if (!q)
-    return;
-  FIO___LOCK_LOCK(q->lock); /* consumers list is only read under the lock */
-  fio___queue_workers_signal(q);
-  FIO___LOCK_UNLOCK(q->lock);
-}
-
-/** Signals all worker threads to stop, waiting for them to complete. */
-SFUNC void fio_queue_workers_join(fio_queue_s *q) {
-  if (!q)
-    return;
-  uint8_t had_workers = !!fio_queue_workers_stop(q);
-  FIO___LOCK_LOCK(q->lock);
-  while (q->consumers.next && q->consumers.next != &q->consumers) {
-    fio___thread_group_s *pos =
-        FIO_PTR_FROM_FIELD(fio___thread_group_s, node, q->consumers.next);
-    fio_atomic_or(&pos->stop, 3);
-    FIO___LOCK_UNLOCK(q->lock);
-    had_workers = 1;
-    unsigned stop;
-    do {
-      /* Acquire the manager's retirement before destroying its wait state. */
-      fio_atomic_load(stop, &pos->stop);
-      if (stop & 2)
-        FIO_THREAD_RESCHEDULE();
-    } while (stop & 2);
-    fio_thread_cond_destroy(&pos->cond);
-    fio_thread_mutex_destroy(&pos->mutex);
-    fio_thread_t thr = pos->thread;
-    fio_atomic_and(&pos->stop, 0); /* releases manager: pos is invalid now */
-    fio_thread_join(&thr);
-    FIO___LOCK_LOCK(q->lock);
-  }
-  FIO___LOCK_UNLOCK(q->lock);
-  if (had_workers) /* a queue with worker threads is emptied on `join` */
-    fio_queue_perform_all(q);
-}
-
-/* *****************************************************************************
-Timer Queue Implementation
-***************************************************************************** */
-FIO_LEAK_COUNTER_DEF(fio___timer_event_s)
-
-FIO_IFUNC void fio___timer_insert(fio___timer_event_s **pos,
-                                  fio___timer_event_s *e) {
-  while (*pos && e->due >= (*pos)->due)
-    pos = &((*pos)->next);
-  e->next = *pos;
-  *pos = e;
-}
-
-FIO_IFUNC fio___timer_event_s *fio___timer_pop(fio___timer_event_s **pos,
-                                               int64_t due) {
-  if (!*pos || (*pos)->due > due)
-    return NULL;
-  fio___timer_event_s *t = *pos;
-  *pos = t->next;
-  return t;
-}
-
-FIO_IFUNC fio___timer_event_s *fio___timer_event_new(
-    fio_timer_schedule_args_s args) {
-  fio___timer_event_s *t = NULL;
-  t = (fio___timer_event_s *)FIO_MEM_REALLOC_(NULL, 0, sizeof(*t), 0);
-  if (!t)
-    goto init_error;
-  FIO_LEAK_COUNTER_ON_ALLOC(fio___timer_event_s);
-  args.repetitions += !args.repetitions;
-  *t = (fio___timer_event_s){
-      .fn = args.fn,
-      .udata1 = args.udata1,
-      .udata2 = args.udata2,
-      .on_finish = args.on_finish,
-      .due = args.start_at + args.every,
-      .every = args.every,
-      .repetitions = args.repetitions,
-  };
-  return t;
-init_error:
-  if (args.on_finish)
-    args.on_finish(args.udata1, args.udata2);
-  return NULL;
-}
-
-FIO_IFUNC void fio___timer_event_free(fio_timer_queue_s *tq,
-                                      fio___timer_event_s *t) {
-  if (!t)
-    return;
-  if (tq && (t->repetitions < 0 || fio_atomic_sub_fetch(&t->repetitions, 1))) {
-    FIO___LOCK_LOCK(tq->lock);
-    fio___timer_insert(&tq->next, t);
-    FIO___LOCK_UNLOCK(tq->lock);
-    return;
-  }
-  if (t->on_finish)
-    t->on_finish(t->udata1, t->udata2);
-  FIO_LEAK_COUNTER_ON_FREE(fio___timer_event_s);
-  FIO_MEM_FREE_(t, sizeof(*t));
-}
-
-FIO_SFUNC void fio___timer_perform(void *timer_, void *t_) {
-  fio_timer_queue_s *tq = (fio_timer_queue_s *)timer_;
-  fio___timer_event_s *t = (fio___timer_event_s *)t_;
-  if (t->fn(t->udata1, t->udata2))
-    tq = NULL;
-  t->due += t->every;
-  fio___timer_event_free(tq, t);
-}
-
-/** Pushes due events from the timer queue to an event queue. */
-SFUNC size_t fio_timer_push2queue(fio_queue_s *queue,
-                                  fio_timer_queue_s *timer,
-                                  int64_t start_at) {
-  size_t r = 0;
-  if (!start_at)
-    start_at = fio_time_milli();
-  if (FIO___LOCK_TRYLOCK(timer->lock))
-    return 0;
-  fio___timer_event_s *t;
-  while ((t = fio___timer_pop(&timer->next, start_at))) {
-    if (FIO_UNLIKELY(fio_queue_push(queue,
-                                    .fn = fio___timer_perform,
-                                    .udata1 = timer,
-                                    .udata2 = t))) {
-      /* No memory to queue it: keep the (still due) event scheduled and
-       * retry on the next call - never drop it (or its on_finish). */
-      fio___timer_insert(&timer->next, t);
-      break;
-    }
-    ++r;
-  }
-  FIO___LOCK_UNLOCK(timer->lock);
-  return r;
-}
-
-void fio_timer_schedule___(void); /* IDE marker */
-/** Adds a time-bound event to the timer queue. */
-SFUNC void fio_timer_schedule FIO_NOOP(fio_timer_queue_s *timer,
-                                       fio_timer_schedule_args_s args) {
-  fio___timer_event_s *t = NULL;
-  if (!timer || !args.fn || !args.every)
-    goto no_timer_queue;
-  if (!args.start_at)
-    args.start_at = fio_time_milli();
-  t = fio___timer_event_new(args);
-  if (!t)
-    return;
-  FIO___LOCK_LOCK(timer->lock);
-  fio___timer_insert(&timer->next, t);
-  FIO___LOCK_UNLOCK(timer->lock);
-  return;
-no_timer_queue:
-  if (args.on_finish)
-    args.on_finish(args.udata1, args.udata2);
-  FIO_LOG_ERROR("fio_timer_schedule called with illegal arguments.");
-}
-
-/**
- * Clears any waiting timer bound tasks.
- *
- * NOTE:
- *
- * The timer queue must NEVER be freed when there's a chance that timer tasks
- * are waiting to be performed in a `fio_queue_s`.
- *
- * This is due to the fact that the tasks may try to reschedule themselves (if
- * they repeat).
- */
-SFUNC void fio_timer_destroy(fio_timer_queue_s *tq) {
-  if (!tq)
-    return;
-  fio___timer_event_s *next = NULL;
-  FIO___LOCK_LOCK(tq->lock);
-  next = tq->next;
-  tq->next = NULL;
-  FIO___LOCK_UNLOCK(tq->lock);
-  FIO___LOCK_DESTROY(tq->lock);
-  while (next) {
-    fio___timer_event_s *tmp = next;
-    next = next->next;
-    fio___timer_event_free(NULL, tmp);
-  }
-}
-/* *****************************************************************************
-Queue/Timer Cleanup
-***************************************************************************** */
-#endif /* FIO_EXTERN_COMPLETE */
-#undef FIO_QUEUE
-#endif /* FIO_QUEUE */
 /* ************************************************************************* */
 #if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
 #define FIO___DEV___           /* Development inclusion - ignore line */
@@ -60127,9 +60495,13 @@ SFUNC int fio_p384_public_key(uint8_t public_key[97],
 /**
  * Generates a random P-384 keypair.
  *
+ * Draws random scalars (secure source, falling back to `fio_rand_bytes`)
+ * until one is in [1, n-1], at most 100 draws.
+ *
  * @param secret_key Output: 48-byte secret key (scalar, big-endian)
  * @param public_key Output: 97-byte uncompressed public key (0x04 || x || y)
- * @return 0 on success, -1 on failure
+ * @return 0 on success, -1 on NULL arguments or after 100 out-of-range draws
+ *         (a broken random source); `secret_key` is then zeroed.
  */
 SFUNC int fio_p384_keypair(uint8_t secret_key[48], uint8_t public_key[97]);
 
@@ -60218,6 +60590,22 @@ typedef struct {
 Field Element Operations (mod p)
 ***************************************************************************** */
 
+/**
+ * Value barrier: returns `x`, hiding its value (e.g. a 0 / all-ones mask)
+ * from the optimizer so masked selects on secrets are not turned into
+ * branches. Empty asm register constraint on GCC/clang; volatile round trip
+ * elsewhere.
+ */
+FIO_IFUNC uint64_t fio___p384_ct_opaque(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+  __asm__("" : "+r"(x));
+#else
+  volatile uint64_t v = x;
+  x = v;
+#endif
+  return x;
+}
+
 /** Copy field element: dest = src */
 FIO_IFUNC void fio___p384_fe_copy(fio___p384_fe_s dest,
                                   const fio___p384_fe_s src) {
@@ -60257,7 +60645,7 @@ FIO_IFUNC int fio___p384_fe_is_zero(const fio___p384_fe_s a) {
 /** Secret-safe check: returns all-ones if field element is zero, else 0. */
 FIO_IFUNC uint64_t fio___p384_fe_ct_is_zero_mask(const fio___p384_fe_s a) {
   uint64_t diff = a[0] | a[1] | a[2] | a[3] | a[4] | a[5];
-  return (uint64_t)0 - (uint64_t)fio_ct_false(diff);
+  return fio___p384_ct_opaque((uint64_t)0 - (uint64_t)fio_ct_false(diff));
 }
 
 /** Public-value compare: returns 0 if equal. */
@@ -60334,7 +60722,7 @@ FIO_IFUNC void fio___p384_fe_add(fio___p384_fe_s r,
 
   /* If carry from addition or no borrow from subtraction, use subtracted value
    */
-  uint64_t mask = (uint64_t)0 - (c | (borrow ^ 1));
+  uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - (c | (borrow ^ 1)));
   r[0] = (s[0] & mask) | (t[0] & ~mask);
   r[1] = (s[1] & mask) | (t[1] & ~mask);
   r[2] = (s[2] & mask) | (t[2] & ~mask);
@@ -60360,7 +60748,7 @@ FIO_IFUNC void fio___p384_fe_sub(fio___p384_fe_s r,
 
   /* If borrow, add p back */
   uint64_t c = 0;
-  uint64_t mask = (uint64_t)0 - borrow;
+  uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - borrow);
   uint64_t s[6];
   s[0] = fio_math_addc64(t[0], FIO___P384_P[0] & mask, 0, &c);
   s[1] = fio_math_addc64(t[1], FIO___P384_P[1] & mask, c, &c);
@@ -60384,189 +60772,97 @@ FIO_IFUNC void fio___p384_fe_neg(fio___p384_fe_s r, const fio___p384_fe_s a) {
 }
 
 /**
- * P-384 reduction using the NIST fast reduction formula.
+ * P-384 reduction of a 768-bit value T = L + H * 2^384 (L, H < 2^384), using
+ * 64-bit limbs and 2^384 = c (mod p), c = 2^128 + 2^96 - 2^32 + 1, i.e. the
+ * limbs {0xFFFFFFFF00000001, 0x00000000FFFFFFFF, 1}.
  *
- * p = 2^384 - 2^128 - 2^96 + 2^32 - 1
- *
- * For a 768-bit number T, we use the NIST formula with 32-bit words.
- * T = (c23,...,c0) where each ci is 32 bits.
- *
- * The result is: T mod p = s1 + 2*s2 + s3 + s4 + s5 + s6 + s7 - s8 - s9 - s10
- * where each si is a 384-bit value constructed from the 32-bit words.
- *
- * Reference: NIST FIPS 186-4, Section D.2.4
+ * Fixed work, no data-dependent branches (field values may be secret):
+ * 1. U = L + H * c                  (U < 2^384 + 2^513, 9 limbs)
+ * 2. V = U_lo + U_hi * c            (U_hi < 2^130, so V < 2^384 + 2^259)
+ * 3. W = V_lo + carry * c           (carry is 0 or 1; if 1, V_lo < 2^259)
+ * 4. W < 2^384 < 2p: one masked subtraction of p.
+ * Valid for any 768-bit input.
  */
 FIO_SFUNC void fio___p384_fe_reduce(fio___p384_fe_s r, const uint64_t t[12]) {
-  /* Extract 32-bit words from 768-bit input (little-endian) */
-  uint32_t c[24];
-  for (int i = 0; i < 12; ++i) {
-    c[2 * i] = (uint32_t)t[i];
-    c[2 * i + 1] = (uint32_t)(t[i] >> 32);
+  const uint64_t c0 = 0xFFFFFFFF00000001ULL, c1 = 0x00000000FFFFFFFFULL;
+  uint64_t u[9], v[6], lo, hi, ca, cb, k;
+
+  /* 1. u = L + H * c0 + (H * c1) << 64 + H << 128 */
+  k = 0;
+  for (int i = 0; i < 6; ++i) {
+    lo = fio_math_mulc64(t[6 + i], c0, &hi);
+    u[i] = fio_math_addc64(t[i], lo, 0, &ca);
+    u[i] = fio_math_addc64(u[i], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  u[6] = k;
+  k = 0;
+  for (int i = 0; i < 6; ++i) {
+    lo = fio_math_mulc64(t[6 + i], c1, &hi);
+    u[i + 1] = fio_math_addc64(u[i + 1], lo, 0, &ca);
+    u[i + 1] = fio_math_addc64(u[i + 1], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  u[7] = k;
+  ca = 0;
+  for (int i = 0; i < 6; ++i)
+    u[i + 2] = fio_math_addc64(u[i + 2], t[6 + i], ca, &ca);
+  u[8] = ca;
+
+  /* 2. v = U_lo + U_hi * c, U_hi = {u[6], u[7], u[8]}; carry -> k */
+  k = 0;
+  for (int i = 0; i < 3; ++i) {
+    lo = fio_math_mulc64(u[6 + i], c0, &hi);
+    v[i] = fio_math_addc64(u[i], lo, 0, &ca);
+    v[i] = fio_math_addc64(v[i], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  v[3] = fio_math_addc64(u[3], k, 0, &ca);
+  v[4] = fio_math_addc64(u[4], 0, ca, &ca);
+  v[5] = fio_math_addc64(u[5], 0, ca, &ca);
+  uint64_t top = ca;
+  k = 0;
+  for (int i = 0; i < 3; ++i) {
+    lo = fio_math_mulc64(u[6 + i], c1, &hi);
+    v[i + 1] = fio_math_addc64(v[i + 1], lo, 0, &ca);
+    v[i + 1] = fio_math_addc64(v[i + 1], k, 0, &cb);
+    k = hi + ca + cb;
+  }
+  v[4] = fio_math_addc64(v[4], k, 0, &ca);
+  v[5] = fio_math_addc64(v[5], 0, ca, &ca);
+  top += ca;
+  v[2] = fio_math_addc64(v[2], u[6], 0, &ca);
+  v[3] = fio_math_addc64(v[3], u[7], ca, &ca);
+  v[4] = fio_math_addc64(v[4], u[8], ca, &ca);
+  v[5] = fio_math_addc64(v[5], 0, ca, &ca);
+  top += ca; /* 0 or 1 */
+
+  /* 3. fold the carry: v += c & mask (no overflow, see above) */
+  {
+    const uint64_t m = fio___p384_ct_opaque((uint64_t)0 - top);
+    v[0] = fio_math_addc64(v[0], c0 & m, 0, &ca);
+    v[1] = fio_math_addc64(v[1], c1 & m, ca, &ca);
+    v[2] = fio_math_addc64(v[2], 1 & m, ca, &ca);
+    v[3] = fio_math_addc64(v[3], 0, ca, &ca);
+    v[4] = fio_math_addc64(v[4], 0, ca, &ca);
+    v[5] = fio_math_addc64(v[5], 0, ca, &ca);
   }
 
-  /* Use 64-bit accumulators for each 32-bit position to handle carries.
-   * acc[0] is LSB (c0 position), acc[11] is MSB (c11 position).
-   * NIST notation: (c11, c10, ..., c1, c0) means
-   * c11 is at position 11 (MSB), c0 is at position 0 (LSB). */
-  int64_t acc[12] = {0};
-
-  /* s1 = (c11, c10, c9, c8, c7, c6, c5, c4, c3, c2, c1, c0) - the low 384 bits
-   */
-  acc[0] += c[0];
-  acc[1] += c[1];
-  acc[2] += c[2];
-  acc[3] += c[3];
-  acc[4] += c[4];
-  acc[5] += c[5];
-  acc[6] += c[6];
-  acc[7] += c[7];
-  acc[8] += c[8];
-  acc[9] += c[9];
-  acc[10] += c[10];
-  acc[11] += c[11];
-
-  /* s2 = (0, 0, 0, 0, 0, c23, c22, c21, 0, 0, 0, 0) - add twice */
-  acc[4] += 2 * (int64_t)c[21];
-  acc[5] += 2 * (int64_t)c[22];
-  acc[6] += 2 * (int64_t)c[23];
-
-  /* s3 = (c23, c22, c21, c20, c19, c18, c17, c16, c15, c14, c13, c12) */
-  acc[0] += c[12];
-  acc[1] += c[13];
-  acc[2] += c[14];
-  acc[3] += c[15];
-  acc[4] += c[16];
-  acc[5] += c[17];
-  acc[6] += c[18];
-  acc[7] += c[19];
-  acc[8] += c[20];
-  acc[9] += c[21];
-  acc[10] += c[22];
-  acc[11] += c[23];
-
-  /* s4 = (c20, c19, c18, c17, c16, c15, c14, c13, c12, c23, c22, c21) */
-  acc[0] += c[21];
-  acc[1] += c[22];
-  acc[2] += c[23];
-  acc[3] += c[12];
-  acc[4] += c[13];
-  acc[5] += c[14];
-  acc[6] += c[15];
-  acc[7] += c[16];
-  acc[8] += c[17];
-  acc[9] += c[18];
-  acc[10] += c[19];
-  acc[11] += c[20];
-
-  /* s5 = (c19, c18, c17, c16, c15, c14, c13, c12, c20, 0, c23, 0) */
-  acc[1] += c[23];
-  acc[3] += c[20];
-  acc[4] += c[12];
-  acc[5] += c[13];
-  acc[6] += c[14];
-  acc[7] += c[15];
-  acc[8] += c[16];
-  acc[9] += c[17];
-  acc[10] += c[18];
-  acc[11] += c[19];
-
-  /* s6 = (0, 0, 0, 0, c23, c22, c21, c20, 0, 0, 0, 0) */
-  acc[4] += c[20];
-  acc[5] += c[21];
-  acc[6] += c[22];
-  acc[7] += c[23];
-
-  /* s7 = (0, 0, 0, 0, 0, 0, c23, c22, c21, 0, 0, c20) */
-  acc[0] += c[20];
-  acc[3] += c[21];
-  acc[4] += c[22];
-  acc[5] += c[23];
-
-  /* s8 = (c22, c21, c20, c19, c18, c17, c16, c15, c14, c13, c12, c23) -
-   * subtract */
-  acc[0] -= c[23];
-  acc[1] -= c[12];
-  acc[2] -= c[13];
-  acc[3] -= c[14];
-  acc[4] -= c[15];
-  acc[5] -= c[16];
-  acc[6] -= c[17];
-  acc[7] -= c[18];
-  acc[8] -= c[19];
-  acc[9] -= c[20];
-  acc[10] -= c[21];
-  acc[11] -= c[22];
-
-  /* s9 = (0, 0, 0, 0, 0, 0, 0, c23, c22, c21, c20, 0) - subtract */
-  acc[1] -= c[20];
-  acc[2] -= c[21];
-  acc[3] -= c[22];
-  acc[4] -= c[23];
-
-  /* s10 = (0, 0, 0, 0, 0, 0, 0, c23, c23, 0, 0, 0) - subtract */
-  acc[3] -= c[23];
-  acc[4] -= c[23];
-
-  /* Carry propagation with signed arithmetic. */
-  for (int i = 0; i < 11; ++i) {
-    int64_t carry = acc[i] >> 32;
-    acc[i] = acc[i] & 0xFFFFFFFFLL;
-    acc[i + 1] += carry;
-  }
-
-  /* Fold the signed top carry back in: 2^384 = 2^128 + 2^96 - 2^32 + 1 (mod
-   * p), i.e. H * 2^384 adds H to words 0, 3, 4 and subtracts it from word 1.
-   * Fixed work, no data-dependent branches (field values may be secret).
-   *
-   * Bound: the sum above is in (-3 * 2^384, 8 * 2^384), so after the carry
-   * propagation |H| <= 8 and the first fold leaves a value in
-   * (-2^133, 2^384 + 2^133). Its carry H' is then -1, 0 or 1, and the second
-   * fold lands in [0, 2^384) (for H' = 1 the low part is < 2^133, for H' = -1
-   * it is > 2^384 - 2^133). */
-  for (int pass = 0; pass < 2; ++pass) {
-    int64_t h = acc[11] >> 32;
-    acc[11] &= 0xFFFFFFFFLL;
-    acc[0] += h;
-    acc[1] -= h;
-    acc[3] += h;
-    acc[4] += h;
-    for (int i = 0; i < 11; ++i) {
-      int64_t carry = acc[i] >> 32;
-      acc[i] = acc[i] & 0xFFFFFFFFLL;
-      acc[i + 1] += carry;
-    }
-  }
-
-  /* Convert back to 64-bit limbs */
-  uint64_t res[6];
-  res[0] = ((uint64_t)(uint32_t)acc[1] << 32) | (uint32_t)acc[0];
-  res[1] = ((uint64_t)(uint32_t)acc[3] << 32) | (uint32_t)acc[2];
-  res[2] = ((uint64_t)(uint32_t)acc[5] << 32) | (uint32_t)acc[4];
-  res[3] = ((uint64_t)(uint32_t)acc[7] << 32) | (uint32_t)acc[6];
-  res[4] = ((uint64_t)(uint32_t)acc[9] << 32) | (uint32_t)acc[8];
-  res[5] = ((uint64_t)(uint32_t)acc[11] << 32) | (uint32_t)acc[10];
-
-  /* Final reduction: res < 2^384 < 2p, so one branchless subtraction. */
+  /* 4. Final reduction: v < 2^384 < 2p, so one branchless subtraction. */
   {
     uint64_t borrow = 0;
     uint64_t sub[6];
-    sub[0] = fio_math_subc64(res[0], FIO___P384_P[0], 0, &borrow);
-    sub[1] = fio_math_subc64(res[1], FIO___P384_P[1], borrow, &borrow);
-    sub[2] = fio_math_subc64(res[2], FIO___P384_P[2], borrow, &borrow);
-    sub[3] = fio_math_subc64(res[3], FIO___P384_P[3], borrow, &borrow);
-    sub[4] = fio_math_subc64(res[4], FIO___P384_P[4], borrow, &borrow);
-    sub[5] = fio_math_subc64(res[5], FIO___P384_P[5], borrow, &borrow);
-    const uint64_t keep = (uint64_t)0 - borrow; /* ~0 if res < p */
+    sub[0] = fio_math_subc64(v[0], FIO___P384_P[0], 0, &borrow);
+    sub[1] = fio_math_subc64(v[1], FIO___P384_P[1], borrow, &borrow);
+    sub[2] = fio_math_subc64(v[2], FIO___P384_P[2], borrow, &borrow);
+    sub[3] = fio_math_subc64(v[3], FIO___P384_P[3], borrow, &borrow);
+    sub[4] = fio_math_subc64(v[4], FIO___P384_P[4], borrow, &borrow);
+    sub[5] = fio_math_subc64(v[5], FIO___P384_P[5], borrow, &borrow);
+    /* ~0 if v < p */
+    const uint64_t keep = fio___p384_ct_opaque((uint64_t)0 - borrow);
     for (int i = 0; i < 6; ++i)
-      res[i] = fio_ct_mux64(keep, res[i], sub[i]);
+      r[i] = fio_ct_mux64(keep, v[i], sub[i]);
   }
-
-  r[0] = res[0];
-  r[1] = res[1];
-  r[2] = res[2];
-  r[3] = res[3];
-  r[4] = res[4];
-  r[5] = res[5];
 }
 
 /** Field multiplication: r = a * b mod p */
@@ -60720,7 +61016,7 @@ FIO_IFUNC void fio___p384_scalar_sub_n_if(fio___p384_scalar_s a,
                                           uint64_t cond) {
   uint64_t borrow = 0;
   uint64_t s[6];
-  const uint64_t mask = (uint64_t)0 - (cond & 1);
+  const uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - (cond & 1));
   s[0] = fio_math_subc64(a[0], FIO___P384_N[0], 0, &borrow);
   s[1] = fio_math_subc64(a[1], FIO___P384_N[1], borrow, &borrow);
   s[2] = fio_math_subc64(a[2], FIO___P384_N[2], borrow, &borrow);
@@ -60779,7 +61075,8 @@ FIO_SFUNC void fio___p384_scalar_reduce(fio___p384_scalar_s r,
   /* at most two conditional subtractions of n */
   for (size_t round = 0; round < 2; ++round) {
     const uint64_t borrow = fio_math_sub(s, rr, n7, 7);
-    const uint64_t mask = borrow - 1; /* all ones when rr >= n */
+    /* all ones when rr >= n */
+    const uint64_t mask = fio___p384_ct_opaque(borrow - 1);
     for (size_t i = 0; i < 7; ++i)
       rr[i] = fio_ct_mux64(mask, s[i], rr[i]);
   }
@@ -61078,7 +61375,8 @@ FIO_SFUNC void fio___p384_point_add_mixed(fio___p384_point_jacobian_s *r,
 FIO_IFUNC void fio___p384_point_cswap(fio___p384_point_jacobian_s *a,
                                       fio___p384_point_jacobian_s *b,
                                       uint64_t swap) {
-  const uint64_t mask = (uint64_t)0 - swap; /* 0x000...0 or 0xFFF...F */
+  /* 0x000...0 or 0xFFF...F */
+  const uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - swap);
   for (int i = 0; i < 6; ++i) {
     uint64_t tmp = mask & (a->x[i] ^ b->x[i]);
     a->x[i] ^= tmp;
@@ -61238,7 +61536,7 @@ FIO_SFUNC void fio___p384_point_mul(fio___p384_point_jacobian_s *r,
 
   for (int i = 383; i >= 0; --i) {
     const uint64_t b = (k[i >> 6] >> (i & 63)) & 1ULL;
-    const uint64_t bmask = (uint64_t)0 - b;
+    const uint64_t bmask = fio___p384_ct_opaque((uint64_t)0 - b);
     fio___p384_point_cswap(&r0, &r1, b);
     fio___p384_point_double_ct(&d, &r0);
     for (int j = 0; j < 6; ++j)
@@ -62224,7 +62522,7 @@ attacker-controlled and RFC 5280 requires exact match.
 /** Build OID value from element. Build ONCE per element, then test
     against any number of constants. Invalid/oversized -> all 0xFF (never
     matches a valid value: byte 15 would be 0xFF, not <= 15). */
-FIO_IFUNC fio_u128 fio___der_oid_value(const fio_der_element_s *elem) {
+FIO_IFUNC fio_u128 fio_der_oid_value(const fio_der_element_s *elem) {
   fio_u128 r;
   if (!elem || elem->len > 15) {
     r.u64[0] = r.u64[1] = ~(uint64_t)0;
@@ -62239,7 +62537,7 @@ FIO_IFUNC fio_u128 fio___der_oid_value(const fio_der_element_s *elem) {
 
 /** Exact compare: two u64 lane ==. No len field, no memcmp, no call.
     Endianness-agnostic (both sides built from identical byte layouts). */
-FIO_IFUNC int fio___der_oid_eq(fio_u128 a, fio_u128 b) {
+FIO_IFUNC int fio_der_oid_eq(fio_u128 a, fio_u128 b) {
   return a.u64[0] == b.u64[0] && a.u64[1] == b.u64[1];
 }
 
@@ -62770,16 +63068,16 @@ SFUNC size_t fio_der_encode_integer(uint8_t *buf,
 SFUNC size_t fio_der_encode_integer_small(uint8_t *buf, uint64_t value);
 
 /**
- * Encode an ASN.1 OID TLV from an OID value (internal).
+ * Encode an ASN.1 OID TLV from an OID value.
  *
  * The OID value holds the DER content bytes in bytes 0-14 and the content
- * length in byte 15 (see fio___der_oid_value). No dot-string parsing.
+ * length in byte 15 (see fio_der_oid_value). No dot-string parsing.
  *
  * @param buf Output buffer (can be NULL to calculate length only)
  * @param oid OID value (fio_u128, length folded into byte 15)
  * @return Number of bytes written/needed, or 0 on error
  */
-SFUNC size_t fio___der_encode_oid(uint8_t *buf, fio_u128 oid);
+SFUNC size_t fio_der_encode_oid(uint8_t *buf, fio_u128 oid);
 
 /**
  * Encode an ASN.1 UTF8String.
@@ -62989,7 +63287,7 @@ SFUNC size_t fio_der_encode_integer_small(uint8_t *buf, uint64_t value) {
 }
 
 /** Encode ASN.1 OID TLV from an OID value (internal) */
-SFUNC size_t fio___der_encode_oid(uint8_t *buf, fio_u128 oid) {
+SFUNC size_t fio_der_encode_oid(uint8_t *buf, fio_u128 oid) {
   size_t content_len = oid.u8[15];
   if (content_len > 15)
     return 0; /* invalid OID value (e.g., the all-0xFF never-match value) */
@@ -64589,6 +64887,1293 @@ Module Cleanup
 #endif /* FIO_EXTERN_COMPLETE */
 #endif /* FIO_RSA */
 #undef FIO_RSA
+/* ************************************************************************* */
+#if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
+#define FIO___DEV___           /* Development inclusion - ignore line */
+#define FIO_MLDSA              /* Development inclusion - ignore line */
+#include "./include.h"         /* Development inclusion - ignore line */
+#endif                         /* Development inclusion - ignore line */
+/* *****************************************************************************
+
+
+
+
+                              ML-DSA-44 (FIPS 204)
+                   Post-Quantum Module-Lattice Digital Signatures
+
+
+
+
+Copyright and License: see header file (000 copyright.h) or top of file
+***************************************************************************** */
+#if defined(FIO_MLDSA) && !defined(H___FIO_MLDSA___H)
+#define H___FIO_MLDSA___H
+
+/* *****************************************************************************
+ML-DSA-44 Module
+
+Pure ML-DSA-44 (FIPS 204, security category 2). HashML-DSA, ML-DSA-65/87,
+external-mu and streaming signing are out of scope.
+
+Dependencies (explicitly selected in `000 dependencies.h`): SHAKE (FIO_SHA3),
+the random module (FIO_RAND) and core (fio_secure_zero, buffer views).
+
+**Note**: This implementation has not been audited. Use at your own risk.
+***************************************************************************** */
+
+/* *****************************************************************************
+ML-DSA-44 Constants
+***************************************************************************** */
+
+/** ML-DSA-44 encoded public key length in bytes. */
+#define FIO_MLDSA44_PUBLICKEYBYTES 1312
+/** ML-DSA-44 encoded secret (private) key length in bytes. */
+#define FIO_MLDSA44_SECRETKEYBYTES 2560
+/** ML-DSA-44 encoded signature length in bytes. */
+#define FIO_MLDSA44_SIGBYTES 2420
+/** ML-DSA key generation seed length in bytes. */
+#define FIO_MLDSA44_SEEDBYTES 32
+/** Maximum ML-DSA context string length in bytes. */
+#define FIO_MLDSA_CONTEXT_MAX 255
+
+/** A borrowed, read-only message and context string for ML-DSA. */
+typedef struct {
+  /** The message (NULL allowed only when its length is zero). */
+  fio_ubuf_info_s msg;
+  /** The context string, up to FIO_MLDSA_CONTEXT_MAX bytes. */
+  fio_ubuf_info_s ctx;
+} fio_mldsa_msg_s;
+
+/* *****************************************************************************
+ML-DSA-44 Key Generation
+***************************************************************************** */
+
+/**
+ * Generates an ML-DSA-44 key pair (FIPS 204 Algorithm 1) from a fresh random
+ * 32 byte seed (`fio_rand_bytes_secure`, falling back to `fio_rand_bytes`).
+ *
+ * Returns 0 on success. Returns -1 when an argument is NULL; on failure each
+ * non-NULL output is zeroed.
+ * `pk` and `sk` must not overlap.
+ */
+SFUNC int fio_mldsa44_keypair(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                              uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]);
+
+/**
+ * Derives an ML-DSA-44 key pair from a 32 byte seed (FIPS 204 Algorithm 6,
+ * ML-DSA.KeyGen_internal). The same seed always yields the same key pair.
+ *
+ * Returns 0 on success. Returns -1 when an argument is NULL; on failure each
+ * non-NULL output is zeroed.
+ * `pk`, `sk` and `seed` must not overlap. The seed is secret key material.
+ */
+SFUNC int fio_mldsa44_keypair_derand(
+    uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+    uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+    const uint8_t seed[FIO_MLDSA44_SEEDBYTES]);
+
+/**
+ * Derives the public key of an ML-DSA-44 expanded secret key (`skEncode`
+ * form, 2560 bytes) and checks the key's t0 / tr consistency.
+ *
+ * Uses the FIPS 204 Algorithm 6 steps on the decoded key: rejects s1 / s2
+ * coefficients outside [-2, 2], recomputes t = NTT^-1(ExpandA(rho) o NTT(s1))
+ * + s2, (t1, t0') = Power2Round(t) and pk = pkEncode(rho, t1), then requires
+ * t0' == t0 and H(pk, 64) == tr.
+ *
+ * This is not full key validation: K and the originating seed cannot be
+ * checked from the expanded key, so a key with a replaced K still passes.
+ * When the seed is available, regenerate with `fio_mldsa44_keypair_derand`
+ * and compare instead (RFC 9881 Section 8.2).
+ *
+ * Returns 0 on success. Returns -1 when an argument is NULL or when the key
+ * fails a check; on failure a non-NULL `pk` is zeroed. `pk` and `sk` must
+ * not overlap.
+ */
+SFUNC int fio_mldsa44_public_key(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                                 const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]);
+
+/* *****************************************************************************
+ML-DSA-44 Signing
+***************************************************************************** */
+
+/**
+ * Signs the message and context string in `m` with pure ML-DSA-44 (FIPS 204
+ * Algorithm 2, hedged: 32 fresh random bytes from `fio_rand_bytes_secure`,
+ * falling back to `fio_rand_bytes`).
+ *
+ * Returns 0 on success. Returns -1 when `sig` or `sk` is NULL, when a view
+ * holds a NULL buffer with a non-zero length, when the context exceeds
+ * FIO_MLDSA_CONTEXT_MAX bytes, when `sk` holds an s1 / s2 coefficient outside
+ * [-2, 2], or when 1024 attempts all fail (practically unreachable). On
+ * failure a non-NULL `sig` is zeroed.
+ *
+ * `sig` must not overlap `sk`, the message or the context. Repeated calls
+ * normally produce different (equally valid) signatures for the same input.
+ */
+SFUNC int fio_mldsa44_sign(uint8_t sig[FIO_MLDSA44_SIGBYTES],
+                           const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                           fio_mldsa_msg_s m);
+
+/* *****************************************************************************
+ML-DSA-44 Verification
+***************************************************************************** */
+
+/**
+ * Verifies a pure ML-DSA-44 signature (FIPS 204 Algorithm 3) over the message
+ * and context string in `m`.
+ *
+ * Returns 0 when the signature is valid. Returns -1 ("not verified") when the
+ * signature is invalid or malformed, when `sig.len` is not
+ * FIO_MLDSA44_SIGBYTES, when `sig.buf` or `pk` is NULL, when a view holds a
+ * NULL buffer with a non-zero length, or when the context exceeds
+ * FIO_MLDSA_CONTEXT_MAX bytes.
+ * -1 is therefore not proof that a signature is invalid.
+ *
+ * Inputs are only read and may overlap. `pk` must point to a complete public
+ * key; its importer checks the wire length.
+ */
+SFUNC int fio_mldsa44_verify(fio_ubuf_info_s sig,
+                             const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                             fio_mldsa_msg_s m);
+
+/* *****************************************************************************
+ML-DSA-44 Parameters (FIPS 204, Table 1) - internal
+***************************************************************************** */
+
+#define FIO___MLDSA_N      256
+#define FIO___MLDSA_Q      8380417
+#define FIO___MLDSA_D      13
+#define FIO___MLDSA44_K    4
+#define FIO___MLDSA44_L    4
+#define FIO___MLDSA44_ETA  2
+#define FIO___MLDSA44_TAU  39
+#define FIO___MLDSA44_BETA 78
+/* gamma1 = 2^17, gamma2 = (q - 1) / 88 */
+#define FIO___MLDSA44_GAMMA1_BITS 17
+#define FIO___MLDSA44_GAMMA2      ((FIO___MLDSA_Q - 1) / 88)
+#define FIO___MLDSA44_OMEGA       80
+/* gate G2: complete signing attempts; max nonce 1023 * 4 + 3 < 2^16 */
+#define FIO___MLDSA44_MAX_ATTEMPTS 1024
+/* lambda / 4 = 32 bytes of commitment hash for lambda = 128 */
+#define FIO___MLDSA44_CTILDEBYTES 32
+
+/* FIPS 204 Section 7.2 / Table 2: public sizes follow from the parameters.
+ * bitlen(q - 1) = 23, bitlen(2 * eta) = 3. */
+FIO_ASSERT_STATIC(FIO_MLDSA44_PUBLICKEYBYTES ==
+                      32 + 32 * FIO___MLDSA44_K * (23 - FIO___MLDSA_D),
+                  "ML-DSA-44 public key length mismatch");
+FIO_ASSERT_STATIC(FIO_MLDSA44_SECRETKEYBYTES ==
+                      32 + 32 + 64 +
+                          32 * ((FIO___MLDSA44_L + FIO___MLDSA44_K) * 3 +
+                                FIO___MLDSA_D * FIO___MLDSA44_K),
+                  "ML-DSA-44 secret key length mismatch");
+FIO_ASSERT_STATIC(FIO_MLDSA44_SIGBYTES ==
+                      FIO___MLDSA44_CTILDEBYTES +
+                          FIO___MLDSA44_L * 32 *
+                              (1 + FIO___MLDSA44_GAMMA1_BITS) +
+                          FIO___MLDSA44_OMEGA + FIO___MLDSA44_K,
+                  "ML-DSA-44 signature length mismatch");
+FIO_ASSERT_STATIC(FIO___MLDSA44_BETA ==
+                      FIO___MLDSA44_TAU * FIO___MLDSA44_ETA,
+                  "ML-DSA-44 beta must equal tau * eta");
+
+/* *****************************************************************************
+ML-DSA-44 Implementation - private core (arithmetic, packing, sampling)
+
+Coefficients are int32_t. Arithmetic right shifts of negative values are
+assumed (checked below); no signed overflow and no left shift of a negative
+value occurs. Montgomery radix R = 2^32.
+***************************************************************************** */
+#if defined(FIO_EXTERN_COMPLETE) || !defined(FIO_EXTERN)
+
+FIO_ASSERT_STATIC((-1 >> 1) == -1 && ((int64_t)-1 >> 1) == -1,
+                  "ML-DSA requires arithmetic right shift of signed values");
+
+/** q^-1 mod 2^32 */
+#define FIO___MLDSA_QINV 58728449UL
+/** 2^64 / 256 mod q: scales the inverse NTT output into Montgomery form. */
+#define FIO___MLDSA_INTT_F 41978
+/** (q - 1) / (2 * gamma2): number of HighBits values (w1 in [0, 43]) */
+#define FIO___MLDSA44_W1_M 44
+/* packed bytes per polynomial */
+#define FIO___MLDSA_T1_BYTES  320 /* 10 bits */
+#define FIO___MLDSA_T0_BYTES  416 /* 13 bits */
+#define FIO___MLDSA_ETA_BYTES 96  /* 3 bits */
+#define FIO___MLDSA_Z_BYTES   576 /* 18 bits */
+#define FIO___MLDSA_W1_BYTES  192 /* 6 bits */
+
+typedef struct {
+  int32_t c[FIO___MLDSA_N];
+} fio___mldsa_poly_s;
+
+/** Decoded public key (pkDecode, Algorithm 23). */
+typedef struct {
+  uint8_t rho[32];
+  fio___mldsa_poly_s t1[FIO___MLDSA44_K];
+} fio___mldsa_pk_s;
+
+/** Decoded secret key (skDecode, Algorithm 25). */
+typedef struct {
+  uint8_t rho[32];
+  uint8_t key[32];
+  uint8_t tr[64];
+  fio___mldsa_poly_s s1[FIO___MLDSA44_L];
+  fio___mldsa_poly_s s2[FIO___MLDSA44_K];
+  fio___mldsa_poly_s t0[FIO___MLDSA44_K];
+} fio___mldsa_sk_s;
+
+/** Decoded signature (sigDecode, Algorithm 27); h coefficients are 0 / 1. */
+typedef struct {
+  uint8_t c[FIO___MLDSA44_CTILDEBYTES];
+  fio___mldsa_poly_s z[FIO___MLDSA44_L];
+  fio___mldsa_poly_s h[FIO___MLDSA44_K];
+} fio___mldsa_sig_s;
+
+/* *****************************************************************************
+Modular arithmetic
+***************************************************************************** */
+
+/** Two's complement bit pattern to int32_t, avoiding implementation-defined
+ * conversion. */
+FIO_IFUNC int32_t fio___mldsa_u2i32(uint32_t x) {
+  return (int32_t)((int64_t)(x & 0x7FFFFFFFUL) - (int64_t)(x & 0x80000000UL));
+}
+
+/** For |a| < 2^31 * q returns r = a * 2^-32 mod q with |r| < q. */
+FIO_IFUNC int32_t fio___mldsa_mont_reduce(int64_t a) {
+  int32_t t = fio___mldsa_u2i32((uint32_t)((uint64_t)a * FIO___MLDSA_QINV));
+  return (int32_t)((a - (int64_t)t * FIO___MLDSA_Q) >> 32);
+}
+
+/** For a <= 2^31 - 2^22 - 1 returns r = a mod q, -6283008 <= r <= 6283008. */
+FIO_IFUNC int32_t fio___mldsa_reduce32(int32_t a) {
+  int32_t t = (a + (1 << 22)) >> 23;
+  return a - t * FIO___MLDSA_Q;
+}
+
+/** Adds q when a is negative (branch-free). */
+FIO_IFUNC int32_t fio___mldsa_caddq(int32_t a) {
+  return a + ((a >> 31) & FIO___MLDSA_Q);
+}
+
+/** Standard representative in [0, q) of a reduce32 operand. */
+FIO_IFUNC int32_t fio___mldsa_freeze(int32_t a) {
+  return fio___mldsa_caddq(fio___mldsa_reduce32(a));
+}
+
+/* *****************************************************************************
+NTT (Algorithms 41 / 42); zetas[k] = zeta^BitRev8(k) * 2^32 mod q, centered
+***************************************************************************** */
+
+static const int32_t fio___mldsa_zetas[FIO___MLDSA_N] = {
+    0,        25847,    -2608894, -518909,  237124,   -777960,  -876248,
+    466468,   1826347,  2353451,  -359251,  -2091905, 3119733,  -2884855,
+    3111497,  2680103,  2725464,  1024112,  -1079900, 3585928,  -549488,
+    -1119584, 2619752,  -2108549, -2118186, -3859737, -1399561, -3277672,
+    1757237,  -19422,   4010497,  280005,   2706023,  95776,    3077325,
+    3530437,  -1661693, -3592148, -2537516, 3915439,  -3861115, -3043716,
+    3574422,  -2867647, 3539968,  -300467,  2348700,  -539299,  -1699267,
+    -1643818, 3505694,  -3821735, 3507263,  -2140649, -1600420, 3699596,
+    811944,   531354,   954230,   3881043,  3900724,  -2556880, 2071892,
+    -2797779, -3930395, -1528703, -3677745, -3041255, -1452451, 3475950,
+    2176455,  -1585221, -1257611, 1939314,  -4083598, -1000202, -3190144,
+    -3157330, -3632928, 126922,   3412210,  -983419,  2147896,  2715295,
+    -2967645, -3693493, -411027,  -2477047, -671102,  -1228525, -22981,
+    -1308169, -381987,  1349076,  1852771,  -1430430, -3343383, 264944,
+    508951,   3097992,  44288,    -1100098, 904516,   3958618,  -3724342,
+    -8578,    1653064,  -3249728, 2389356,  -210977,  759969,   -1316856,
+    189548,   -3553272, 3159746,  -1851402, -2409325, -177440,  1315589,
+    1341330,  1285669,  -1584928, -812732,  -1439742, -3019102, -3881060,
+    -3628969, 3839961,  2091667,  3407706,  2316500,  3817976,  -3342478,
+    2244091,  -2446433, -3562462, 266997,   2434439,  -1235728, 3513181,
+    -3520352, -3759364, -1197226, -3193378, 900702,   1859098,  909542,
+    819034,   495491,   -1613174, -43260,   -522500,  -655327,  -3122442,
+    2031748,  3207046,  -3556995, -525098,  -768622,  -3595838, 342297,
+    286988,   -2437823, 4108315,  3437287,  -3342277, 1735879,  203044,
+    2842341,  2691481,  -2590150, 1265009,  4055324,  1247620,  2486353,
+    1595974,  -3767016, 1250494,  2635921,  -3548272, -2994039, 1869119,
+    1903435,  -1050970, -1333058, 1237275,  -3318210, -1430225, -451100,
+    1312455,  3306115,  -1962642, -1279661, 1917081,  -2546312, -1374803,
+    1500165,  777191,   2235880,  3406031,  -542412,  -2831860, -1671176,
+    -1846953, -2584293, -3724270, 594136,   -3776993, -2013608, 2432395,
+    2454455,  -164721,  1957272,  3369112,  185531,   -1207385, -3183426,
+    162844,   1616392,  3014001,  810149,   1652634,  -3694233, -1799107,
+    -3038916, 3523897,  3866901,  269760,   2213111,  -975884,  1717735,
+    472078,   -426683,  1723600,  -1803090, 1910376,  -1667432, -1104333,
+    -260646,  -3833893, -2939036, -2235985, -420899,  -2286327, 183443,
+    -976891,  1612842,  -3545687, -554416,  3919660,  -48306,   -1362209,
+    3937738,  1400424,  -846154,  1976782};
+
+/** Forward NTT in place. Input |a| < q; output |a| < 9q (not reduced). */
+FIO_SFUNC void fio___mldsa_ntt(fio___mldsa_poly_s *p) {
+  int32_t *a = p->c;
+  size_t k = 0;
+  for (size_t len = 128; len > 0; len >>= 1) {
+    for (size_t start = 0; start < FIO___MLDSA_N; start += 2 * len) {
+      const int64_t zeta = fio___mldsa_zetas[++k];
+      for (size_t j = start; j < start + len; ++j) {
+        int32_t t = fio___mldsa_mont_reduce(zeta * a[j + len]);
+        a[j + len] = a[j] - t;
+        a[j] = a[j] + t;
+      }
+    }
+  }
+}
+
+/** Inverse NTT in place, output times 2^32. Input |a| < q; output |a| < q. */
+FIO_SFUNC void fio___mldsa_invntt_tomont(fio___mldsa_poly_s *p) {
+  int32_t *a = p->c;
+  size_t k = FIO___MLDSA_N;
+  for (size_t len = 1; len < FIO___MLDSA_N; len <<= 1) {
+    for (size_t start = 0; start < FIO___MLDSA_N; start += 2 * len) {
+      const int64_t zeta = -(int64_t)fio___mldsa_zetas[--k];
+      for (size_t j = start; j < start + len; ++j) {
+        int32_t t = a[j];
+        a[j] = t + a[j + len];
+        a[j + len] = fio___mldsa_mont_reduce(zeta * (t - a[j + len]));
+      }
+    }
+  }
+  for (size_t j = 0; j < FIO___MLDSA_N; ++j)
+    a[j] = fio___mldsa_mont_reduce((int64_t)FIO___MLDSA_INTT_F * a[j]);
+}
+
+/** r = a * b * 2^-32 per coefficient (NTT domain); |a * b| < 2^31 * q. */
+FIO_IFUNC void fio___mldsa_poly_pointwise(fio___mldsa_poly_s *r,
+                                          const fio___mldsa_poly_s *a,
+                                          const fio___mldsa_poly_s *b) {
+  for (size_t i = 0; i < FIO___MLDSA_N; ++i)
+    r->c[i] = fio___mldsa_mont_reduce((int64_t)a->c[i] * b->c[i]);
+}
+
+/* *****************************************************************************
+Rounding (Algorithms 35 - 40)
+***************************************************************************** */
+
+/** Power2Round for a in [0, q): returns r1, sets r0 in (-2^12, 2^12]. */
+FIO_IFUNC int32_t fio___mldsa_power2round(int32_t *r0, int32_t a) {
+  int32_t r1 = (a + (1 << (FIO___MLDSA_D - 1)) - 1) >> FIO___MLDSA_D;
+  *r0 = a - r1 * (1 << FIO___MLDSA_D);
+  return r1;
+}
+
+/** Decompose for a in [0, q), gamma2 = (q - 1) / 88, branch-free. Returns
+ * r1 in [0, 43] and sets r0 so that a = r1 * 2 * gamma2 + r0 (mod q). */
+FIO_IFUNC int32_t fio___mldsa_decompose(int32_t *r0, int32_t a) {
+  int32_t r1 = (a + 127) >> 7;
+  r1 = (r1 * 11275 + (1 << 23)) >> 24;
+  r1 ^= ((43 - r1) >> 31) & r1;
+  *r0 = a - r1 * 2 * FIO___MLDSA44_GAMMA2;
+  *r0 -= (((FIO___MLDSA_Q - 1) / 2 - *r0) >> 31) & FIO___MLDSA_Q;
+  return r1;
+}
+
+/** MakeHint (Algorithm 39): 1 if HighBits(r) != HighBits(r + z), else 0.
+ * r and r + z must be reduce32 operands (no overflow). Branch-free. */
+FIO_IFUNC int32_t fio___mldsa_make_hint(int32_t z, int32_t r) {
+  int32_t ignr;
+  int32_t r1 = fio___mldsa_decompose(&ignr, fio___mldsa_freeze(r));
+  int32_t v1 = fio___mldsa_decompose(&ignr, fio___mldsa_freeze(r + z));
+  uint32_t d = (uint32_t)(r1 ^ v1);
+  return (int32_t)((d | (0U - d)) >> 31);
+}
+
+/** UseHint (Algorithm 40) for r in [0, q); public data only. */
+FIO_IFUNC int32_t fio___mldsa_use_hint(int32_t h, int32_t r) {
+  int32_t r0;
+  int32_t r1 = fio___mldsa_decompose(&r0, r);
+  if (!h)
+    return r1;
+  if (r0 > 0)
+    return (r1 == FIO___MLDSA44_W1_M - 1) ? 0 : r1 + 1;
+  return (r1 == 0) ? FIO___MLDSA44_W1_M - 1 : r1 - 1;
+}
+
+/* *****************************************************************************
+Bit packing (Algorithms 16 - 19), little-endian bit order
+***************************************************************************** */
+
+/** Packs 256 `bits`-wide values: `b - p[i]` when `sub`, else `p[i]`. */
+FIO_SFUNC void fio___mldsa_pack(uint8_t *out,
+                                const fio___mldsa_poly_s *p,
+                                unsigned bits,
+                                int32_t b,
+                                int sub) {
+  const uint32_t mask = (uint32_t)((1UL << bits) - 1);
+  uint64_t acc = 0;
+  unsigned n = 0;
+  for (size_t i = 0; i < FIO___MLDSA_N; ++i) {
+    uint32_t v = (uint32_t)(sub ? b - p->c[i] : p->c[i]) & mask;
+    acc |= (uint64_t)v << n;
+    n += bits;
+    while (n >= 8) {
+      *out++ = (uint8_t)acc;
+      acc >>= 8;
+      n -= 8;
+    }
+  }
+}
+
+/** Unpacks 256 `bits`-wide values: `b - v` when `sub`, else `v`. */
+FIO_SFUNC void fio___mldsa_unpack(fio___mldsa_poly_s *p,
+                                  const uint8_t *in,
+                                  unsigned bits,
+                                  int32_t b,
+                                  int sub) {
+  const uint32_t mask = (uint32_t)((1UL << bits) - 1);
+  uint64_t acc = 0;
+  unsigned n = 0;
+  for (size_t i = 0; i < FIO___MLDSA_N; ++i) {
+    while (n < bits) {
+      acc |= (uint64_t)(*in++) << n;
+      n += 8;
+    }
+    int32_t v = (int32_t)(acc & mask);
+    acc >>= bits;
+    n -= bits;
+    p->c[i] = sub ? b - v : v;
+  }
+}
+
+/* *****************************************************************************
+Key / signature encoding (Algorithms 20 - 28)
+***************************************************************************** */
+
+/** pkEncode (Algorithm 22); t1 coefficients in [0, 1023]. */
+FIO_SFUNC void fio___mldsa_pk_encode(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                                     const fio___mldsa_pk_s *k) {
+  FIO_MEMCPY(pk, k->rho, 32);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i)
+    fio___mldsa_pack(pk + 32 + i * FIO___MLDSA_T1_BYTES, k->t1 + i, 10, 0, 0);
+}
+
+/** pkDecode (Algorithm 23); every input decodes in range. */
+FIO_SFUNC void fio___mldsa_pk_decode(
+    fio___mldsa_pk_s *k,
+    const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES]) {
+  FIO_MEMCPY(k->rho, pk, 32);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i)
+    fio___mldsa_unpack(k->t1 + i, pk + 32 + i * FIO___MLDSA_T1_BYTES, 10, 0, 0);
+}
+
+/** skEncode (Algorithm 24); s1 / s2 in [-2, 2], t0 in (-2^12, 2^12]. */
+FIO_SFUNC void fio___mldsa_sk_encode(uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                                     const fio___mldsa_sk_s *k) {
+  uint8_t *o = sk;
+  FIO_MEMCPY(o, k->rho, 32);
+  FIO_MEMCPY(o + 32, k->key, 32);
+  FIO_MEMCPY(o + 64, k->tr, 64);
+  o += 128;
+  for (size_t i = 0; i < FIO___MLDSA44_L; ++i, o += FIO___MLDSA_ETA_BYTES)
+    fio___mldsa_pack(o, k->s1 + i, 3, FIO___MLDSA44_ETA, 1);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i, o += FIO___MLDSA_ETA_BYTES)
+    fio___mldsa_pack(o, k->s2 + i, 3, FIO___MLDSA44_ETA, 1);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i, o += FIO___MLDSA_T0_BYTES)
+    fio___mldsa_pack(o, k->t0 + i, 13, 1 << (FIO___MLDSA_D - 1), 1);
+}
+
+/** Returns 1 when a decoded coefficient (range [-5, 2]) is below -eta. */
+FIO_IFUNC uint32_t fio___mldsa_eta_bad(const fio___mldsa_poly_s *p) {
+  uint32_t bad = 0;
+  for (size_t i = 0; i < FIO___MLDSA_N; ++i) /* no early exit */
+    bad |= (uint32_t)(p->c[i] + FIO___MLDSA44_ETA);
+  return bad >> 31;
+}
+
+/** skDecode (Algorithm 25) with malformed s1 / s2 rejection (gate G1).
+ * Returns 0, or -1 when a coefficient lies outside [-eta, eta]. The caller
+ * wipes `k` in both cases. */
+FIO_SFUNC int fio___mldsa_sk_decode(
+    fio___mldsa_sk_s *k,
+    const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]) {
+  const uint8_t *in = sk;
+  uint32_t bad = 0;
+  FIO_MEMCPY(k->rho, in, 32);
+  FIO_MEMCPY(k->key, in + 32, 32);
+  FIO_MEMCPY(k->tr, in + 64, 64);
+  in += 128;
+  for (size_t i = 0; i < FIO___MLDSA44_L; ++i, in += FIO___MLDSA_ETA_BYTES) {
+    fio___mldsa_unpack(k->s1 + i, in, 3, FIO___MLDSA44_ETA, 1);
+    bad |= fio___mldsa_eta_bad(k->s1 + i);
+  }
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i, in += FIO___MLDSA_ETA_BYTES) {
+    fio___mldsa_unpack(k->s2 + i, in, 3, FIO___MLDSA44_ETA, 1);
+    bad |= fio___mldsa_eta_bad(k->s2 + i);
+  }
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i, in += FIO___MLDSA_T0_BYTES)
+    fio___mldsa_unpack(k->t0 + i, in, 13, 1 << (FIO___MLDSA_D - 1), 1);
+  return 0 - (int)bad;
+}
+
+/** HintBitPack (Algorithm 20) into omega + k bytes. Writes at most omega
+ * indices (signing rejects hints with more than omega ones). */
+FIO_SFUNC void fio___mldsa_hint_pack(
+    uint8_t y[FIO___MLDSA44_OMEGA + FIO___MLDSA44_K],
+    const fio___mldsa_poly_s h[FIO___MLDSA44_K]) {
+  size_t idx = 0;
+  FIO_MEMSET(y, 0, FIO___MLDSA44_OMEGA + FIO___MLDSA44_K);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    for (size_t j = 0; j < FIO___MLDSA_N; ++j) {
+      if (h[i].c[j] && idx < FIO___MLDSA44_OMEGA)
+        y[idx++] = (uint8_t)j;
+    }
+    y[FIO___MLDSA44_OMEGA + i] = (uint8_t)idx;
+  }
+}
+
+/** HintBitUnpack (Algorithm 21). Returns 0, or -1 for malformed input. */
+FIO_SFUNC int fio___mldsa_hint_unpack(
+    fio___mldsa_poly_s h[FIO___MLDSA44_K],
+    const uint8_t y[FIO___MLDSA44_OMEGA + FIO___MLDSA44_K]) {
+  size_t idx = 0;
+  FIO_MEMSET(h, 0, sizeof(*h) * FIO___MLDSA44_K);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    const size_t end = y[FIO___MLDSA44_OMEGA + i];
+    if (end < idx || end > FIO___MLDSA44_OMEGA)
+      return -1;
+    const size_t first = idx;
+    for (; idx < end; ++idx) {
+      if (idx > first && y[idx - 1] >= y[idx])
+        return -1;
+      h[i].c[y[idx]] = 1;
+    }
+  }
+  for (; idx < FIO___MLDSA44_OMEGA; ++idx)
+    if (y[idx])
+      return -1;
+  return 0;
+}
+
+/** sigEncode (Algorithm 26); z in [-gamma1 + 1, gamma1], h with <= omega
+ * ones. */
+FIO_SFUNC void fio___mldsa_sig_encode(uint8_t sig[FIO_MLDSA44_SIGBYTES],
+                                      const fio___mldsa_sig_s *s) {
+  uint8_t *o = sig + FIO___MLDSA44_CTILDEBYTES;
+  FIO_MEMCPY(sig, s->c, FIO___MLDSA44_CTILDEBYTES);
+  for (size_t i = 0; i < FIO___MLDSA44_L; ++i, o += FIO___MLDSA_Z_BYTES)
+    fio___mldsa_pack(o,
+                     s->z + i,
+                     FIO___MLDSA44_GAMMA1_BITS + 1,
+                     (int32_t)1 << FIO___MLDSA44_GAMMA1_BITS,
+                     1);
+  fio___mldsa_hint_pack(o, s->h);
+}
+
+/** sigDecode (Algorithm 27). Returns 0, or -1 for a malformed hint. */
+FIO_SFUNC int fio___mldsa_sig_decode(fio___mldsa_sig_s *s,
+                                     const uint8_t sig[FIO_MLDSA44_SIGBYTES]) {
+  const uint8_t *in = sig + FIO___MLDSA44_CTILDEBYTES;
+  FIO_MEMCPY(s->c, sig, FIO___MLDSA44_CTILDEBYTES);
+  for (size_t i = 0; i < FIO___MLDSA44_L; ++i, in += FIO___MLDSA_Z_BYTES)
+    fio___mldsa_unpack(s->z + i,
+                       in,
+                       FIO___MLDSA44_GAMMA1_BITS + 1,
+                       (int32_t)1 << FIO___MLDSA44_GAMMA1_BITS,
+                       1);
+  return fio___mldsa_hint_unpack(s->h, in);
+}
+
+/** w1Encode (Algorithm 28); w1 coefficients in [0, 43]. */
+FIO_SFUNC void fio___mldsa_w1_encode(
+    uint8_t out[FIO___MLDSA44_K * FIO___MLDSA_W1_BYTES],
+    const fio___mldsa_poly_s w1[FIO___MLDSA44_K]) {
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i)
+    fio___mldsa_pack(out + i * FIO___MLDSA_W1_BYTES, w1 + i, 6, 0, 0);
+}
+
+/* *****************************************************************************
+Sampling (Algorithms 29 - 34). Streaming samplers are uncapped (gate G2).
+Samplers with secret or attempt-dependent input wipe XOF state and buffers.
+***************************************************************************** */
+
+/** RejNTTPoly (Algorithm 30) on the 34 byte seed rho || s || r (public). */
+FIO_SFUNC void fio___mldsa_rej_ntt_poly(fio___mldsa_poly_s *a,
+                                        const uint8_t seed[34]) {
+  uint8_t buf[168]; /* SHAKE128 rate, a multiple of 3 */
+  fio_sha3_s h = fio_shake128_init();
+  size_t j = 0;
+  fio_shake_consume(&h, seed, 34);
+  while (j < FIO___MLDSA_N) {
+    fio_shake_squeeze(&h, buf, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf) && j < FIO___MLDSA_N; i += 3) {
+      uint32_t t = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+                   ((uint32_t)(buf[i + 2] & 0x7F) << 16);
+      if (t < FIO___MLDSA_Q)
+        a->c[j++] = (int32_t)t;
+    }
+  }
+}
+
+/** ExpandA (Algorithm 32): A[r][s] = RejNTTPoly(rho || s || r). */
+FIO_SFUNC void fio___mldsa_expand_a(
+    fio___mldsa_poly_s a[FIO___MLDSA44_K][FIO___MLDSA44_L],
+    const uint8_t rho[32]) {
+  uint8_t seed[34];
+  FIO_MEMCPY(seed, rho, 32);
+  for (size_t r = 0; r < FIO___MLDSA44_K; ++r) {
+    for (size_t s = 0; s < FIO___MLDSA44_L; ++s) {
+      seed[32] = (uint8_t)s;
+      seed[33] = (uint8_t)r;
+      fio___mldsa_rej_ntt_poly(&a[r][s], seed);
+    }
+  }
+}
+
+/** RejBoundedPoly (Algorithm 31) for eta = 2 on a 66 byte secret seed. */
+FIO_SFUNC void fio___mldsa_rej_bounded_poly(fio___mldsa_poly_s *a,
+                                            const uint8_t seed[66]) {
+  uint8_t buf[136]; /* SHAKE256 rate */
+  fio_sha3_s h = fio_shake256_init();
+  size_t j = 0;
+  fio_shake_consume(&h, seed, 66);
+  while (j < FIO___MLDSA_N) {
+    fio_shake_squeeze(&h, buf, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf) && j < FIO___MLDSA_N; ++i) {
+      /* CoeffFromHalfByte (Algorithm 15): b < 15 -> 2 - (b mod 5) */
+      uint32_t z0 = buf[i] & 15U;
+      uint32_t z1 = (uint32_t)buf[i] >> 4;
+      if (z0 < 15)
+        a->c[j++] = 2 - (int32_t)(z0 - 5 * ((z0 * 205) >> 10));
+      if (z1 < 15 && j < FIO___MLDSA_N)
+        a->c[j++] = 2 - (int32_t)(z1 - 5 * ((z1 * 205) >> 10));
+    }
+  }
+  fio_secure_zero(buf, sizeof(buf));
+  fio_secure_zero(&h, sizeof(h));
+}
+
+/** ExpandS (Algorithm 33) from the 64 byte secret seed rho'. */
+FIO_SFUNC void fio___mldsa_expand_s(fio___mldsa_poly_s s1[FIO___MLDSA44_L],
+                                    fio___mldsa_poly_s s2[FIO___MLDSA44_K],
+                                    const uint8_t rho_prime[64]) {
+  uint8_t seed[66];
+  FIO_MEMCPY(seed, rho_prime, 64);
+  seed[65] = 0;
+  for (size_t r = 0; r < FIO___MLDSA44_L; ++r) {
+    seed[64] = (uint8_t)r;
+    fio___mldsa_rej_bounded_poly(s1 + r, seed);
+  }
+  for (size_t r = 0; r < FIO___MLDSA44_K; ++r) {
+    seed[64] = (uint8_t)(r + FIO___MLDSA44_L);
+    fio___mldsa_rej_bounded_poly(s2 + r, seed);
+  }
+  fio_secure_zero(seed, sizeof(seed));
+}
+
+/** ExpandMask (Algorithm 34): y[r] from rho'' || IntegerToBytes(mu + r, 2).
+ * Callers keep mu + l - 1 < 2^16 (gate G2: mu <= 4092). */
+FIO_SFUNC void fio___mldsa_expand_mask(fio___mldsa_poly_s y[FIO___MLDSA44_L],
+                                       const uint8_t rho_pp[64],
+                                       uint32_t mu) {
+  uint8_t seed[66];
+  uint8_t buf[FIO___MLDSA_Z_BYTES];
+  FIO_MEMCPY(seed, rho_pp, 64);
+  for (size_t r = 0; r < FIO___MLDSA44_L; ++r) {
+    const uint32_t n = mu + (uint32_t)r;
+    fio_sha3_s h = fio_shake256_init();
+    seed[64] = (uint8_t)n;
+    seed[65] = (uint8_t)(n >> 8);
+    fio_shake_consume(&h, seed, sizeof(seed));
+    fio_shake_squeeze(&h, buf, sizeof(buf));
+    fio_secure_zero(&h, sizeof(h));
+    fio___mldsa_unpack(y + r,
+                       buf,
+                       FIO___MLDSA44_GAMMA1_BITS + 1,
+                       (int32_t)1 << FIO___MLDSA44_GAMMA1_BITS,
+                       1);
+    fio_secure_zero(buf, sizeof(buf));
+  }
+  fio_secure_zero(seed, sizeof(seed));
+}
+
+/** Returns -1 when a == b, else 0 (branch-free; a, b < 2^31). */
+FIO_IFUNC int32_t fio___mldsa_eq_mask(size_t a, size_t b) {
+  return -(int32_t)(((uint32_t)(a ^ b) - 1U) >> 31);
+}
+
+/** SampleInBall (Algorithm 29): tau = 39 coefficients of +-1. Rejecting
+ * j > i is part of the standard. The swap c[i] = c[j], c[j] = sign scans
+ * c[0..i] with masks, so no memory address depends on j. */
+FIO_SFUNC void fio___mldsa_sample_in_ball(
+    fio___mldsa_poly_s *c,
+    const uint8_t ctilde[FIO___MLDSA44_CTILDEBYTES]) {
+  uint8_t buf[136]; /* SHAKE256 rate */
+  fio_sha3_s h = fio_shake256_init();
+  uint64_t signs;
+  size_t pos = 8;
+  fio_shake_consume(&h, ctilde, FIO___MLDSA44_CTILDEBYTES);
+  fio_shake_squeeze(&h, buf, sizeof(buf));
+  signs = fio_buf2u64_le(buf);
+  FIO_MEMSET(c, 0, sizeof(*c));
+  for (size_t i = FIO___MLDSA_N - FIO___MLDSA44_TAU; i < FIO___MLDSA_N; ++i) {
+    const int32_t sign = 1 - 2 * (int32_t)(signs & 1);
+    int32_t cj = 0;
+    size_t j;
+    do {
+      if (pos == sizeof(buf)) {
+        fio_shake_squeeze(&h, buf, sizeof(buf));
+        pos = 0;
+      }
+      j = buf[pos++];
+    } while (j > i);
+    for (size_t k = 0; k <= i; ++k) /* cj = c[j]; c[i] is still 0 */
+      cj |= c->c[k] & fio___mldsa_eq_mask(k, j);
+    c->c[i] = cj;
+    for (size_t k = 0; k <= i; ++k) { /* c[j] = sign */
+      const int32_t m = fio___mldsa_eq_mask(k, j);
+      c->c[k] = (c->c[k] & ~m) | (sign & m);
+    }
+    signs >>= 1;
+  }
+  fio_secure_zero(buf, sizeof(buf));
+  fio_secure_zero(&h, sizeof(h));
+  fio_secure_zero(&signs, sizeof(signs));
+}
+
+/* *****************************************************************************
+Scratch pool: four static slots per translation unit, one checkout per
+operation, wiped before every release (gate G3).
+***************************************************************************** */
+
+/** Key generation working set. */
+typedef struct {
+  fio___mldsa_poly_s a[FIO___MLDSA44_K][FIO___MLDSA44_L]; /* A, then A o s1 */
+  fio___mldsa_poly_s s1_hat[FIO___MLDSA44_L];
+  fio___mldsa_pk_s pk; /* rho, t1 */
+  fio___mldsa_sk_s sk; /* rho, K, tr, s1, s2, t (then t0) */
+  fio___mldsa_poly_s t0[FIO___MLDSA44_K]; /* public_key: recomputed t0 */
+  uint8_t in[FIO_MLDSA44_SEEDBYTES + 2];  /* xi || k || l */
+  uint8_t h[128];                        /* rho || rho' || K */
+} fio___mldsa_keygen_s;
+
+/** Verification working set (public data only). */
+typedef struct {
+  fio___mldsa_poly_s a[FIO___MLDSA44_K][FIO___MLDSA44_L]; /* A, then A o z */
+  fio___mldsa_pk_s pk;   /* rho, t1, then NTT(c) o NTT(t1 * 2^d) */
+  fio___mldsa_sig_s sig; /* c~, z (then NTT(z)), h */
+  fio___mldsa_poly_s c;  /* c, then NTT(c) */
+  fio___mldsa_poly_s w[FIO___MLDSA44_K]; /* w'Approx, then w1' */
+  uint8_t tr[64];
+  uint8_t mu[64];
+  uint8_t w1[FIO___MLDSA44_K * FIO___MLDSA_W1_BYTES];
+  uint8_t c2[FIO___MLDSA44_CTILDEBYTES]; /* c~' */
+} fio___mldsa_verify_s;
+
+/** One signing attempt's data, wiped as a unit after every attempt. */
+typedef struct {
+  fio___mldsa_poly_s y[FIO___MLDSA44_L];
+  fio___mldsa_poly_s w[FIO___MLDSA44_K]; /* w, then w - cs2 */
+  fio___mldsa_poly_s t[FIO___MLDSA44_K]; /* w1, cs2, ct0 */
+  fio___mldsa_poly_s c;                  /* NTT(c) */
+  fio___mldsa_sig_s sig;                 /* c~, z (first NTT(y)), h */
+  uint8_t w1[FIO___MLDSA44_K * FIO___MLDSA_W1_BYTES];
+} fio___mldsa_attempt_s;
+
+/** Signing working set. */
+typedef struct {
+  fio___mldsa_poly_s a[FIO___MLDSA44_K][FIO___MLDSA44_L]; /* A (public) */
+  fio___mldsa_sk_s sk; /* rho, K, tr, then NTT(s1), NTT(s2), NTT(t0) */
+  fio___mldsa_attempt_s at;
+  uint8_t in[128]; /* K || rnd || mu */
+  uint8_t rho_pp[64];
+} fio___mldsa_sign_s;
+
+/** Per-operation scratch views (one slot holds any of them). */
+typedef union {
+  fio___mldsa_keygen_s kg;
+  fio___mldsa_verify_s vf;
+  fio___mldsa_sign_s sg;
+} fio___mldsa_scratch_u;
+
+/* Signing is the largest view: it stores A for all attempts. */
+FIO_ASSERT_STATIC(sizeof(fio___mldsa_scratch_u) ==
+                      sizeof(fio___mldsa_sign_s),
+                  "ML-DSA signing view sizes the scratch slot");
+FIO_ASSERT_STATIC(sizeof(fio___mldsa_sign_s) <= 51296,
+                  "ML-DSA scratch slot grew beyond its measured 51,296 B");
+
+FIO_STATIC_SAFE_ALLOC_DEF(fio___mldsa_scratch, fio___mldsa_scratch_u, 1, 4)
+
+/** Waits for one of the four scratch slots. */
+FIO_SFUNC fio___mldsa_scratch_u *fio___mldsa_scratch_acquire(void) {
+  fio___mldsa_scratch_u *slot;
+  while (!(slot = fio___mldsa_scratch_try()))
+    FIO_THREAD_RESCHEDULE();
+  return slot;
+}
+
+/** Wipes a scratch slot and returns it to the pool. */
+FIO_SFUNC void fio___mldsa_scratch_release(fio___mldsa_scratch_u *s) {
+  fio_secure_zero(s, sizeof(*s));
+  (void)fio___mldsa_scratch_free(s);
+}
+
+/* *****************************************************************************
+Key generation (Algorithms 1 and 6)
+***************************************************************************** */
+
+/** Zeroes the non-NULL key outputs of a failed call; returns -1. */
+FIO_SFUNC int fio___mldsa_keypair_fail(uint8_t *pk, uint8_t *sk) {
+  if (pk)
+    FIO_MEMSET(pk, 0, FIO_MLDSA44_PUBLICKEYBYTES);
+  if (sk)
+    FIO_MEMSET(sk, 0, FIO_MLDSA44_SECRETKEYBYTES);
+  return -1;
+}
+
+/** Algorithm 6 lines 5 - 6 on `k->pk.rho`, `k->sk.s1` and `k->sk.s2`:
+ * t = NTT^-1(A o NTT(s1)) + s2, (t1, t0) = Power2Round(t). Writes t1 to
+ * `k->pk.t1` and t0 to `t0` (`k->sk.t0` for keygen, `k->t0` for the
+ * public_key check). Wipes the product and NTT(s1) arrays at their last use. */
+FIO_SFUNC void fio___mldsa_keygen_t(fio___mldsa_keygen_s *k,
+                                    fio___mldsa_poly_s t0[FIO___MLDSA44_K]) {
+  /* t = NTT^-1(A o NTT(s1)) + s2, accumulated in t0 */
+  fio___mldsa_expand_a(k->a, k->pk.rho);
+  for (size_t j = 0; j < FIO___MLDSA44_L; ++j) {
+    k->s1_hat[j] = k->sk.s1[j];
+    fio___mldsa_ntt(k->s1_hat + j);
+  }
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    int32_t *t = t0[i].c;
+    for (size_t j = 0; j < FIO___MLDSA44_L; ++j)
+      fio___mldsa_poly_pointwise(&k->a[i][j], &k->a[i][j], k->s1_hat + j);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) /* |sum| < 4q */
+      t[n] = fio___mldsa_reduce32(k->a[i][0].c[n] + k->a[i][1].c[n] +
+                                  k->a[i][2].c[n] + k->a[i][3].c[n]);
+    fio_secure_zero(k->a[i], sizeof(k->a[i])); /* row of A o NTT(s1) */
+  }
+  fio_secure_zero(k->s1_hat, sizeof(k->s1_hat)); /* last use: final row */
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    int32_t *t = t0[i].c;
+    fio___mldsa_invntt_tomont(t0 + i);
+    /* (t1, t0) = Power2Round(t); t0 overwrites t in place */
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n)
+      k->pk.t1[i].c[n] = fio___mldsa_power2round(
+          t + n,
+          fio___mldsa_freeze(t[n] + k->sk.s2[i].c[n]));
+  }
+}
+
+/** ML-DSA.KeyGen_internal (Algorithm 6) on a checked-out slot whose
+ * `kg.in[0..31]` already holds xi. Wipes the slot's seed buffers and
+ * transformed / product arrays at their last use, then the whole slot, and
+ * releases it (gate G3; small scalar / register copies are not covered). */
+FIO_SFUNC void fio___mldsa_keygen_slot(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                                       uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                                       fio___mldsa_scratch_u *slot) {
+  fio___mldsa_keygen_s *k = &slot->kg;
+
+  /* (rho, rho', K) = H(xi || k || l, 128); xi is wiped right after */
+  k->in[FIO_MLDSA44_SEEDBYTES] = FIO___MLDSA44_K;
+  k->in[FIO_MLDSA44_SEEDBYTES + 1] = FIO___MLDSA44_L;
+  fio_shake256(k->h, sizeof(k->h), k->in, sizeof(k->in));
+  fio_secure_zero(k->in, sizeof(k->in));
+  FIO_MEMCPY(k->pk.rho, k->h, 32);
+  FIO_MEMCPY(k->sk.rho, k->h, 32);
+  FIO_MEMCPY(k->sk.key, k->h + 96, 32);
+  fio_secure_zero(k->h + 96, 32);
+  fio___mldsa_expand_s(k->sk.s1, k->sk.s2, k->h + 32);
+  fio_secure_zero(k->h, sizeof(k->h));
+
+  fio___mldsa_keygen_t(k, k->sk.t0);
+
+  /* pk = pkEncode(rho, t1); tr = H(pk, 64); sk = skEncode(...) */
+  fio___mldsa_pk_encode(pk, &k->pk);
+  fio_shake256(k->sk.tr, sizeof(k->sk.tr), pk, FIO_MLDSA44_PUBLICKEYBYTES);
+  fio___mldsa_sk_encode(sk, &k->sk);
+  /* sk encoding is the last use of K, s1, s2 and t0: wipe the whole slot */
+  fio___mldsa_scratch_release(slot);
+}
+
+SFUNC int fio_mldsa44_keypair_derand(
+    uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+    uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+    const uint8_t seed[FIO_MLDSA44_SEEDBYTES]) {
+  fio___mldsa_scratch_u *slot;
+  if (!pk || !sk || !seed)
+    return fio___mldsa_keypair_fail(pk, sk);
+  slot = fio___mldsa_scratch_acquire();
+  FIO_MEMCPY(slot->kg.in, seed, FIO_MLDSA44_SEEDBYTES); /* borrowed seed */
+  fio___mldsa_keygen_slot(pk, sk, slot);
+  return 0;
+}
+
+SFUNC int fio_mldsa44_keypair(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                              uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]) {
+  fio___mldsa_scratch_u *slot;
+  if (!pk || !sk)
+    return fio___mldsa_keypair_fail(pk, sk);
+  slot = fio___mldsa_scratch_acquire();
+  /* xi is drawn straight into the slot and wiped right after H(xi || k || l) */
+  if (fio_rand_bytes_secure(slot->kg.in, FIO_MLDSA44_SEEDBYTES))
+    fio_rand_bytes(slot->kg.in, FIO_MLDSA44_SEEDBYTES);
+  fio___mldsa_keygen_slot(pk, sk, slot);
+  return 0;
+}
+
+/* *****************************************************************************
+Public key derivation with t0 / tr consistency check (Algorithm 6 steps on a
+decoded secret key)
+***************************************************************************** */
+
+SFUNC int fio_mldsa44_public_key(uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                                 const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES]) {
+  fio___mldsa_scratch_u *slot;
+  fio___mldsa_keygen_s *k;
+  uint32_t bad, diff = 0;
+  volatile uint32_t verdict;
+  if (!pk)
+    return -1;
+  if (!sk)
+    goto fail;
+  slot = fio___mldsa_scratch_acquire();
+  k = &slot->kg;
+  /* G1 result is folded into `bad`; the work below runs either way */
+  bad = (uint32_t)fio___mldsa_sk_decode(&k->sk, sk) & 1U;
+  FIO_MEMCPY(k->pk.rho, k->sk.rho, 32);
+  fio___mldsa_keygen_t(k, k->t0); /* supplied t0 stays in k->sk.t0 */
+  fio___mldsa_pk_encode(pk, &k->pk);
+  fio_shake256(k->h, 64, pk, FIO_MLDSA44_PUBLICKEYBYTES);
+  /* fixed-work aggregate comparisons (no early exit) */
+  for (size_t i = 0; i < 64; ++i)
+    diff |= (uint32_t)(k->h[i] ^ k->sk.tr[i]);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i)
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n)
+      diff |= (uint32_t)(k->t0[i].c[n] ^ k->sk.t0[i].c[n]);
+  bad |= (diff | (0U - diff)) >> 31;
+  /* commit the verdict before the wipe. In the reviewed builds this kept the
+   * comparisons (and their operands) from being scheduled after the release
+   * into stack spills; observed codegen only, not a language guarantee */
+  verdict = bad;
+  FIO_COMPILER_GUARD;
+  fio___mldsa_scratch_release(slot); /* s1, s2, t0, K, products */
+  if (!verdict)                      /* the single validity branch */
+    return 0;
+fail:
+  FIO_MEMSET(pk, 0, FIO_MLDSA44_PUBLICKEYBYTES);
+  return -1;
+}
+
+/* *****************************************************************************
+Message representative (Algorithms 2 / 3 with 7 / 8), shared by sign / verify
+***************************************************************************** */
+
+/** Returns non-zero when a message or context view is unusable: a NULL buffer
+ * with a non-zero length, or a context longer than FIO_MLDSA_CONTEXT_MAX. */
+FIO_IFUNC int fio___mldsa_msg_bad(fio_mldsa_msg_s m) {
+  return m.ctx.len > FIO_MLDSA_CONTEXT_MAX || (m.ctx.len && !m.ctx.buf) ||
+         (m.msg.len && !m.msg.buf);
+}
+
+/** mu = H(tr || IntegerToBytes(0, 1) || IntegerToBytes(|ctx|, 1) || ctx || M,
+ * 64) for pure ML-DSA; the caller checked `fio___mldsa_msg_bad`. Control flow
+ * depends only on the lengths. Signing will feed secret messages here, so the
+ * SHAKE state is wiped. */
+FIO_SFUNC void fio___mldsa_mu(uint8_t mu[64],
+                              const uint8_t tr[64],
+                              fio_mldsa_msg_s m) {
+  const uint8_t prefix[2] = {0, (uint8_t)m.ctx.len};
+  fio_sha3_s h = fio_shake256_init();
+  fio_shake_consume(&h, tr, 64);
+  fio_shake_consume(&h, prefix, sizeof(prefix));
+  fio_shake_consume(&h, m.ctx.buf, m.ctx.len);
+  fio_shake_consume(&h, m.msg.buf, m.msg.len);
+  fio_shake_squeeze(&h, mu, 64);
+  fio_secure_zero(&h, sizeof(h));
+}
+
+/* *****************************************************************************
+Verification (Algorithms 3 and 8). All inputs are public: rejections may exit
+early and the hint / norm checks may branch.
+***************************************************************************** */
+
+/** Returns 1 when every z coefficient satisfies |z| < gamma1 - beta. */
+FIO_SFUNC int fio___mldsa_z_ok(const fio___mldsa_poly_s z[FIO___MLDSA44_L]) {
+  const int32_t bound =
+      ((int32_t)1 << FIO___MLDSA44_GAMMA1_BITS) - FIO___MLDSA44_BETA;
+  for (size_t i = 0; i < FIO___MLDSA44_L; ++i)
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n)
+      if (z[i].c[n] >= bound || z[i].c[n] <= -bound)
+        return 0;
+  return 1;
+}
+
+/** ML-DSA.Verify_internal (Algorithm 8) with mu computed from `m`. Returns 0
+ * when the signature is valid, else -1. */
+FIO_SFUNC int fio___mldsa_verify_slot(
+    fio___mldsa_verify_s *v,
+    const uint8_t sig[FIO_MLDSA44_SIGBYTES],
+    const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+    fio_mldsa_msg_s m) {
+  fio_sha3_s h;
+  uint8_t diff = 0;
+  if (fio___mldsa_sig_decode(&v->sig, sig) || !fio___mldsa_z_ok(v->sig.z))
+    return -1;
+  fio___mldsa_pk_decode(&v->pk, pk);
+  fio___mldsa_expand_a(v->a, v->pk.rho);
+  fio_shake256(v->tr, sizeof(v->tr), pk, FIO_MLDSA44_PUBLICKEYBYTES);
+  fio___mldsa_mu(v->mu, v->tr, m);
+  fio___mldsa_sample_in_ball(&v->c, v->sig.c);
+  fio___mldsa_ntt(&v->c);
+  for (size_t j = 0; j < FIO___MLDSA44_L; ++j)
+    fio___mldsa_ntt(v->sig.z + j);
+
+  /* w'Approx = NTT^-1(A o NTT(z) - NTT(c) o NTT(t1 * 2^d)); w1' = UseHint */
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    int32_t *ct = v->pk.t1[i].c;
+    int32_t *w = v->w[i].c;
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) /* t1 < 2^10: no overflow */
+      ct[n] *= (int32_t)1 << FIO___MLDSA_D;
+    fio___mldsa_ntt(v->pk.t1 + i);
+    fio___mldsa_poly_pointwise(v->pk.t1 + i, v->pk.t1 + i, &v->c);
+    for (size_t j = 0; j < FIO___MLDSA44_L; ++j)
+      fio___mldsa_poly_pointwise(&v->a[i][j], &v->a[i][j], v->sig.z + j);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) /* |sum| < 5q */
+      w[n] = fio___mldsa_reduce32(v->a[i][0].c[n] + v->a[i][1].c[n] +
+                                  v->a[i][2].c[n] + v->a[i][3].c[n] - ct[n]);
+    fio___mldsa_invntt_tomont(v->w + i);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n)
+      w[n] = fio___mldsa_use_hint(v->sig.h[i].c[n], fio___mldsa_freeze(w[n]));
+  }
+
+  /* c~' = H(mu || w1Encode(w1'), lambda / 4) */
+  fio___mldsa_w1_encode(v->w1, v->w);
+  h = fio_shake256_init();
+  fio_shake_consume(&h, v->mu, sizeof(v->mu));
+  fio_shake_consume(&h, v->w1, sizeof(v->w1));
+  fio_shake_squeeze(&h, v->c2, sizeof(v->c2));
+  for (size_t i = 0; i < FIO___MLDSA44_CTILDEBYTES; ++i)
+    diff |= (uint8_t)(v->c2[i] ^ v->sig.c[i]);
+  return 0 - (diff != 0);
+}
+
+SFUNC int fio_mldsa44_verify(fio_ubuf_info_s sig,
+                             const uint8_t pk[FIO_MLDSA44_PUBLICKEYBYTES],
+                             fio_mldsa_msg_s m) {
+  fio___mldsa_scratch_u *slot;
+  int r;
+  if (!sig.buf || sig.len != FIO_MLDSA44_SIGBYTES || !pk ||
+      fio___mldsa_msg_bad(m))
+    return -1;
+  slot = fio___mldsa_scratch_acquire();
+  r = fio___mldsa_verify_slot(&slot->vf, sig.buf, pk, m);
+  fio___mldsa_scratch_release(slot);
+  return r;
+}
+
+/* *****************************************************************************
+Signing (Algorithms 2 and 7). The rejection decision of each attempt is
+required by the standard and reveals the attempt count. All four rejection
+conditions are folded into one flag without early exits and tested by a
+single branch; standardized sampling (SampleInBall, ExpandMask) keeps its own
+control flow. The hint is serialized only after acceptance.
+***************************************************************************** */
+
+/** Returns 1 when |a| >= bound (branch-free; |a| < 2^30, bound > 0). */
+FIO_IFUNC uint32_t fio___mldsa_abs_ge(int32_t a, int32_t bound) {
+  const int32_t m = a >> 31;
+  return (uint32_t)((bound - 1) - ((a ^ m) - m)) >> 31;
+}
+
+/** One attempt of the Algorithm 7 loop with ExpandMask nonce `kappa`. Leaves
+ * c~, z and h in `s->at.sig` and returns 0 when the attempt is accepted, else
+ * a non-zero rejection flag. */
+FIO_SFUNC uint32_t fio___mldsa_sign_attempt(fio___mldsa_sign_s *s,
+                                            uint32_t kappa) {
+  fio___mldsa_attempt_s *at = &s->at;
+  const uint8_t *mu = s->in + 64;
+  uint32_t bad = 0, hints = 0;
+  fio_sha3_s h;
+
+  /* y = ExpandMask(rho'', kappa); w = NTT^-1(A o NTT(y)) */
+  fio___mldsa_expand_mask(at->y, s->rho_pp, kappa);
+  for (size_t j = 0; j < FIO___MLDSA44_L; ++j) {
+    at->sig.z[j] = at->y[j];
+    fio___mldsa_ntt(at->sig.z + j);
+  }
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    int32_t *w = at->w[i].c;
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) { /* |sum| < 4q */
+      int32_t acc = 0;
+      for (size_t j = 0; j < FIO___MLDSA44_L; ++j)
+        acc += fio___mldsa_mont_reduce((int64_t)s->a[i][j].c[n] *
+                                       at->sig.z[j].c[n]);
+      w[n] = fio___mldsa_reduce32(acc);
+    }
+    fio___mldsa_invntt_tomont(at->w + i);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) { /* w1 = HighBits(w) */
+      int32_t r0;
+      w[n] = fio___mldsa_freeze(w[n]);
+      at->t[i].c[n] = fio___mldsa_decompose(&r0, w[n]);
+    }
+  }
+
+  /* c~ = H(mu || w1Encode(w1), lambda / 4); c = SampleInBall(c~) */
+  fio___mldsa_w1_encode(at->w1, at->t);
+  h = fio_shake256_init();
+  fio_shake_consume(&h, mu, 64);
+  fio_shake_consume(&h, at->w1, sizeof(at->w1));
+  fio_shake_squeeze(&h, at->sig.c, FIO___MLDSA44_CTILDEBYTES);
+  fio_secure_zero(&h, sizeof(h));
+  fio___mldsa_sample_in_ball(&at->c, at->sig.c);
+  fio___mldsa_ntt(&at->c);
+
+  /* z = y + <<c s1>>; reduce32 yields the exact value (|z| < q / 4) */
+  for (size_t j = 0; j < FIO___MLDSA44_L; ++j) {
+    int32_t *z = at->sig.z[j].c;
+    fio___mldsa_poly_pointwise(at->sig.z + j, &at->c, s->sk.s1 + j);
+    fio___mldsa_invntt_tomont(at->sig.z + j);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) {
+      z[n] = fio___mldsa_reduce32(z[n] + at->y[j].c[n]);
+      bad |= fio___mldsa_abs_ge(z[n],
+                                ((int32_t)1 << FIO___MLDSA44_GAMMA1_BITS) -
+                                    FIO___MLDSA44_BETA);
+    }
+  }
+
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    int32_t *w = at->w[i].c;
+    int32_t *t = at->t[i].c;
+    /* r0 = LowBits(w - <<c s2>>); w keeps w - c s2 in [0, q) */
+    fio___mldsa_poly_pointwise(at->t + i, &at->c, s->sk.s2 + i);
+    fio___mldsa_invntt_tomont(at->t + i);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) {
+      int32_t r0;
+      w[n] = fio___mldsa_freeze(w[n] - t[n]);
+      (void)fio___mldsa_decompose(&r0, w[n]);
+      bad |= fio___mldsa_abs_ge(r0, FIO___MLDSA44_GAMMA2 - FIO___MLDSA44_BETA);
+    }
+    /* ct0 = <<c t0>> (exact after reduce32); h = MakeHint(-ct0, w-cs2+ct0) */
+    fio___mldsa_poly_pointwise(at->t + i, &at->c, s->sk.t0 + i);
+    fio___mldsa_invntt_tomont(at->t + i);
+    for (size_t n = 0; n < FIO___MLDSA_N; ++n) {
+      const int32_t ct0 = fio___mldsa_reduce32(t[n]);
+      const int32_t hint = fio___mldsa_make_hint(-ct0, w[n] + ct0);
+      bad |= fio___mldsa_abs_ge(ct0, FIO___MLDSA44_GAMMA2);
+      at->sig.h[i].c[n] = hint;
+      hints += (uint32_t)hint;
+    }
+  }
+  bad |= (uint32_t)(FIO___MLDSA44_OMEGA - hints) >> 31; /* #h > omega */
+  return bad;
+}
+
+/** ML-DSA.Sign_internal (Algorithm 7) on a checked-out slot whose
+ * `sg.in[32..63]` holds rnd. Runs at most `cap` (1 to 1024) complete
+ * attempts and writes `sig` on success. Wipes K / rnd and each attempt's data
+ * at their last use, then the whole slot, and releases it (gate G3). Returns
+ * 0, or -1 with `sig` zeroed (G1-invalid key or no accepted attempt).
+ * `*attempts` (when not NULL) receives the number of attempts run. */
+FIO_SFUNC int fio___mldsa_sign_slot(
+    uint8_t sig[FIO_MLDSA44_SIGBYTES],
+    const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+    fio_mldsa_msg_s m,
+    fio___mldsa_scratch_u *slot,
+    size_t cap,
+    size_t *attempts) {
+  fio___mldsa_sign_s *s = &slot->sg;
+  size_t n = 0;
+  int r = -1;
+  if (fio___mldsa_sk_decode(&s->sk, sk))
+    goto finish;
+  for (size_t j = 0; j < FIO___MLDSA44_L; ++j)
+    fio___mldsa_ntt(s->sk.s1 + j);
+  for (size_t i = 0; i < FIO___MLDSA44_K; ++i) {
+    fio___mldsa_ntt(s->sk.s2 + i);
+    fio___mldsa_ntt(s->sk.t0 + i);
+  }
+  fio___mldsa_expand_a(s->a, s->sk.rho);
+
+  /* mu = H(tr || M', 64); rho'' = H(K || rnd || mu, 64) */
+  fio___mldsa_mu(s->in + 64, s->sk.tr, m);
+  FIO_MEMCPY(s->in, s->sk.key, 32);
+  fio_shake256(s->rho_pp, sizeof(s->rho_pp), s->in, sizeof(s->in));
+  fio_secure_zero(s->in, 64);                    /* K || rnd */
+  fio_secure_zero(s->sk.key, sizeof(s->sk.key)); /* last use of K */
+
+  while (n < cap) {
+    const uint32_t bad =
+        fio___mldsa_sign_attempt(s, (uint32_t)n * FIO___MLDSA44_L);
+    ++n;
+    if (!bad) {
+      fio___mldsa_sig_encode(sig, &s->at.sig); /* accepted: now public */
+      r = 0;
+      break;
+    }
+    fio_secure_zero(&s->at, sizeof(s->at)); /* rejected attempt */
+  }
+
+finish:
+  if (r)
+    FIO_MEMSET(sig, 0, FIO_MLDSA44_SIGBYTES);
+  if (attempts)
+    *attempts = n;
+  fio___mldsa_scratch_release(slot); /* NTT(s), NTT(t0), rho'', mu, ... */
+  return r;
+}
+
+/** Signing entry point: `rnd` NULL draws fresh randomness (public API);
+ * tests pass a fixed rnd and a smaller `cap`. `cap` must be 1 to 1024; 0 or a
+ * larger value fails (-1, `sig` zeroed) without an attempt. */
+FIO_SFUNC int fio___mldsa_sign(uint8_t *sig,
+                               const uint8_t *sk,
+                               fio_mldsa_msg_s m,
+                               const uint8_t *rnd,
+                               size_t cap,
+                               size_t *attempts) {
+  fio___mldsa_scratch_u *slot;
+  if (attempts)
+    *attempts = 0;
+  if (!sig)
+    return -1;
+  if (!sk || fio___mldsa_msg_bad(m) || !cap || cap > FIO___MLDSA44_MAX_ATTEMPTS)
+    goto fail;
+  slot = fio___mldsa_scratch_acquire();
+  if (rnd)
+    FIO_MEMCPY(slot->sg.in + 32, rnd, 32);
+  else if (fio_rand_bytes_secure(slot->sg.in + 32, 32))
+    fio_rand_bytes(slot->sg.in + 32, 32);
+  return fio___mldsa_sign_slot(sig, sk, m, slot, cap, attempts);
+fail:
+  FIO_MEMSET(sig, 0, FIO_MLDSA44_SIGBYTES);
+  return -1;
+}
+
+SFUNC int fio_mldsa44_sign(uint8_t sig[FIO_MLDSA44_SIGBYTES],
+                           const uint8_t sk[FIO_MLDSA44_SECRETKEYBYTES],
+                           fio_mldsa_msg_s m) {
+  return fio___mldsa_sign(sig, sk, m, NULL, FIO___MLDSA44_MAX_ATTEMPTS, NULL);
+}
+
+#endif /* FIO_EXTERN_COMPLETE || !FIO_EXTERN */
+
+/* *****************************************************************************
+Cleanup
+***************************************************************************** */
+#undef FIO___MLDSA_N
+#undef FIO___MLDSA_Q
+#undef FIO___MLDSA_D
+#undef FIO___MLDSA44_K
+#undef FIO___MLDSA44_L
+#undef FIO___MLDSA44_ETA
+#undef FIO___MLDSA44_TAU
+#undef FIO___MLDSA44_BETA
+#undef FIO___MLDSA44_GAMMA1_BITS
+#undef FIO___MLDSA44_GAMMA2
+#undef FIO___MLDSA44_OMEGA
+#undef FIO___MLDSA44_MAX_ATTEMPTS
+#undef FIO___MLDSA44_CTILDEBYTES
+#undef FIO___MLDSA_QINV
+#undef FIO___MLDSA_INTT_F
+#undef FIO___MLDSA44_W1_M
+#undef FIO___MLDSA_T1_BYTES
+#undef FIO___MLDSA_T0_BYTES
+#undef FIO___MLDSA_ETA_BYTES
+#undef FIO___MLDSA_Z_BYTES
+#undef FIO___MLDSA_W1_BYTES
+#undef FIO_MLDSA
+#endif /* FIO_MLDSA */
 /* ************************************************************************* */
 #if !defined(FIO_INCLUDE_FILE) /* Dev test - ignore line */
 #define FIO___DEV___           /* Development inclusion - ignore line */
@@ -66467,6 +68052,8 @@ This module provides X.509v3 certificate parsing for TLS 1.3 certificate
 verification. It supports:
 
 - RSA, ECDSA (P-256, P-384), and Ed25519 public keys
+- ML-DSA-44 public keys and signatures (RFC 9881), when the FIO_MLDSA module
+  is included (otherwise ML-DSA keys parse as FIO_X509_KEY_UNKNOWN)
 - Signature verification using issuer certificates
 - Validity period checking
 - Hostname matching (CN and SAN with wildcards)
@@ -66489,6 +68076,7 @@ typedef enum {
   FIO_X509_KEY_ECDSA_P256 = 2, /**< ECDSA with P-256/secp256r1 */
   FIO_X509_KEY_ECDSA_P384 = 3, /**< ECDSA with P-384/secp384r1 */
   FIO_X509_KEY_ED25519 = 4,    /**< Ed25519 (EdDSA) */
+  FIO_X509_KEY_MLDSA44 = 5,    /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_x509_key_algo_e;
 
 /** Signature algorithm types */
@@ -66503,6 +68091,7 @@ typedef enum {
   FIO_X509_SIGNATURE_ECDSA_SHA256 = 7,     /**< ecdsa-with-SHA256 */
   FIO_X509_SIGNATURE_ECDSA_SHA384 = 8,     /**< ecdsa-with-SHA384 */
   FIO_X509_SIGNATURE_ED25519 = 9,          /**< Ed25519 */
+  FIO_X509_SIGNATURE_MLDSA44 = 10, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_x509_signature_algo_e;
 
 /** Key Usage bit flags (RFC 5280 Section 4.2.1.3)
@@ -66617,6 +68206,9 @@ typedef struct fio_x509_cert_s {
     struct {
       fio_ubuf_info_s key; /**< 32-byte Ed25519 public key */
     } ed25519;
+    struct {
+      fio_ubuf_info_s key; /**< 1312-byte ML-DSA-44 public key (pkEncode) */
+    } mldsa44;
   } pubkey;
 
   /** Signature value (pointer into DER data) */
@@ -66681,8 +68273,8 @@ X.509 OID Constants (fio_u128 byte-15 design)
 
 An OID value is a plain fio_u128 where bytes 0-14 hold the DER content bytes
 (zero-padded) and byte 15 holds the content length. Compare parsed OID
-elements against these constants with fio___der_oid_eq (two u64 lane ==,
-no memcmp, no call) after building the value once with fio___der_oid_value.
+elements against these constants with fio_der_oid_eq (two u64 lane ==,
+no memcmp, no call) after building the value once with fio_der_oid_value.
 Generated by `bun ./ai-tools/oid-table.js c` - do not edit by hand.
 ***************************************************************************** */
 
@@ -66706,6 +68298,8 @@ Generated by `bun ./ai-tools/oid-table.js c` - do not edit by hand.
   ((fio_u128){.u8 = {0x2B, 0x65, 0x70, [15] = 3}}) /* 1.3.101.112 */
 #define FIO_X509_OID_ED448 \
   ((fio_u128){.u8 = {0x2B, 0x65, 0x71, [15] = 3}}) /* 1.3.101.113 */
+#define FIO_X509_OID_ML_DSA_44 \
+  ((fio_u128){.u8 = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11, [15] = 9}}) /* 2.16.840.1.101.3.4.3.17 */
 #define FIO_X509_OID_MGF1 \
   ((fio_u128){.u8 = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08, [15] = 9}}) /* 1.2.840.113549.1.1.8 */
 
@@ -67142,12 +68736,12 @@ FIO_SFUNC size_t fio___x509_hash_algo_len(const fio_der_element_s *alg) {
       (fio_der_iterator_next(&it, &params) || !FIO___X509_TAG(&params, 0x05) ||
        params.len || !FIO___X509_DONE(&it)))
     return 0;
-  fio_u128 v = fio___der_oid_value(&oid);
-  if (fio___der_oid_eq(v, FIO_X509_OID_SHA256))
+  fio_u128 v = fio_der_oid_value(&oid);
+  if (fio_der_oid_eq(v, FIO_X509_OID_SHA256))
     return 32;
-  if (fio___der_oid_eq(v, FIO_X509_OID_SHA384))
+  if (fio_der_oid_eq(v, FIO_X509_OID_SHA384))
     return 48;
-  if (fio___der_oid_eq(v, FIO_X509_OID_SHA512))
+  if (fio_der_oid_eq(v, FIO_X509_OID_SHA512))
     return 64;
   return 0;
 }
@@ -67189,7 +68783,7 @@ fio___x509_parse_pss_params(fio_der_iterator_s *alg_it) {
     fio_der_iterator_init(&mgf_it, &inner);
     if (fio_der_iterator_next(&mgf_it, &mgf_oid) ||
         !FIO___X509_TAG(&mgf_oid, 0x06) ||
-        !fio___der_oid_eq(fio___der_oid_value(&mgf_oid), FIO_X509_OID_MGF1) ||
+        !fio_der_oid_eq(fio_der_oid_value(&mgf_oid), FIO_X509_OID_MGF1) ||
         fio_der_iterator_next(&mgf_it, &mgf_hash) || !FIO___X509_DONE(&mgf_it))
       return FIO_X509_SIGNATURE_UNKNOWN;
     mgf_hash_len = fio___x509_hash_algo_len(&mgf_hash);
@@ -67232,9 +68826,15 @@ fio___x509_parse_signature_algo(const fio_der_element_s *alg_id) {
     return FIO_X509_SIGNATURE_UNKNOWN;
 
   /* Check against known OIDs (build value once, then test constants) */
-  fio_u128 oid_val = fio___der_oid_value(&oid);
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_RSA_PSS))
+  fio_u128 oid_val = fio_der_oid_value(&oid);
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_RSA_PSS))
     return fio___x509_parse_pss_params(&it);
+#if defined(H___FIO_MLDSA___H)
+  /* ML-DSA (RFC 9881 Section 2): parameters MUST be absent (NULL rejected) */
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ML_DSA_44))
+    return FIO___X509_DONE(&it) ? FIO_X509_SIGNATURE_MLDSA44
+                                : FIO_X509_SIGNATURE_UNKNOWN;
+#endif
 
   /* Other algorithms: parameters absent or NULL (RFC 4055 / 5758 / 8410) */
   if (!FIO___X509_DONE(&it) &&
@@ -67242,17 +68842,17 @@ fio___x509_parse_signature_algo(const fio_der_element_s *alg_id) {
        params.len || !FIO___X509_DONE(&it)))
     return FIO_X509_SIGNATURE_UNKNOWN;
 
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_SHA256_WITH_RSA))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_SHA256_WITH_RSA))
     return FIO_X509_SIGNATURE_RSA_PKCS1_SHA256;
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_SHA384_WITH_RSA))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_SHA384_WITH_RSA))
     return FIO_X509_SIGNATURE_RSA_PKCS1_SHA384;
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_SHA512_WITH_RSA))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_SHA512_WITH_RSA))
     return FIO_X509_SIGNATURE_RSA_PKCS1_SHA512;
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_ECDSA_WITH_SHA256))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ECDSA_WITH_SHA256))
     return FIO_X509_SIGNATURE_ECDSA_SHA256;
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_ECDSA_WITH_SHA384))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ECDSA_WITH_SHA384))
     return FIO_X509_SIGNATURE_ECDSA_SHA384;
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_ED25519))
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ED25519))
     return FIO_X509_SIGNATURE_ED25519;
 
   return FIO_X509_SIGNATURE_UNKNOWN;
@@ -67302,8 +68902,8 @@ FIO_SFUNC int fio___x509_parse_pubkey(fio_x509_cert_s *cert,
                      !FIO___X509_DONE(&alg_it)))
     return -1;
 
-  fio_u128 oid_val = fio___der_oid_value(&oid);
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
+  fio_u128 oid_val = fio_der_oid_value(&oid);
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
     /* RSA public key - bits contains SEQUENCE { n INTEGER, e INTEGER } */
     if (has_params && (!FIO___X509_TAG(&params, 0x05) || params.len))
       return -1;
@@ -67335,15 +68935,15 @@ FIO_SFUNC int fio___x509_parse_pubkey(fio_x509_cert_s *cert,
         (cert->pubkey.rsa.e.len == 1 && cert->pubkey.rsa.e.buf[0] < 3))
       return -1;
 
-  } else if (fio___der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
+  } else if (fio_der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
     /* ECDSA - the named curve parameter is required */
     if (!has_params || !FIO___X509_TAG(&params, 0x06))
       return -1;
 
-    fio_u128 curve_val = fio___der_oid_value(&params);
-    if (fio___der_oid_eq(curve_val, FIO_X509_OID_SECP256R1)) {
+    fio_u128 curve_val = fio_der_oid_value(&params);
+    if (fio_der_oid_eq(curve_val, FIO_X509_OID_SECP256R1)) {
       cert->key_algo = FIO_X509_KEY_ECDSA_P256;
-    } else if (fio___der_oid_eq(curve_val, FIO_X509_OID_SECP384R1)) {
+    } else if (fio_der_oid_eq(curve_val, FIO_X509_OID_SECP384R1)) {
       cert->key_algo = FIO_X509_KEY_ECDSA_P384;
     } else {
       return -1; /* Unsupported curve */
@@ -67354,12 +68954,22 @@ FIO_SFUNC int fio___x509_parse_pubkey(fio_x509_cert_s *cert,
      * The point is decoded and validated (on-curve) when it is used. */
     cert->pubkey.ecdsa.point = FIO_UBUF_INFO2((uint8_t *)bits, bit_len);
 
-  } else if (fio___der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
+  } else if (fio_der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
     /* Ed25519 - no parameters, 32 byte key directly in BIT STRING (RFC 8410) */
     if (has_params || bit_len != 32)
       return -1;
     cert->key_algo = FIO_X509_KEY_ED25519;
     cert->pubkey.ed25519.key = FIO_UBUF_INFO2((uint8_t *)bits, bit_len);
+
+#if defined(H___FIO_MLDSA___H)
+  } else if (fio_der_oid_eq(oid_val, FIO_X509_OID_ML_DSA_44)) {
+    /* ML-DSA-44 - parameters absent (NULL rejected), the raw 1312 byte
+     * pkEncode output directly in the BIT STRING (RFC 9881 Sections 2, 4) */
+    if (has_params || bit_len != FIO_MLDSA44_PUBLICKEYBYTES)
+      return -1;
+    cert->key_algo = FIO_X509_KEY_MLDSA44;
+    cert->pubkey.mldsa44.key = FIO_UBUF_INFO2((uint8_t *)bits, bit_len);
+#endif /* without FIO_MLDSA an ML-DSA key is FIO_X509_KEY_UNKNOWN */
 
   } else {
     cert->key_algo = FIO_X509_KEY_UNKNOWN;
@@ -67408,7 +69018,7 @@ FIO_SFUNC void fio___x509_extract_cn(fio_x509_cert_s *cert,
         continue;
 
       /* Check if this is Common Name */
-      if (fio___der_oid_eq(fio___der_oid_value(&type_oid),
+      if (fio_der_oid_eq(fio_der_oid_value(&type_oid),
                            FIO_X509_OID_COMMON_NAME)) {
         size_t len;
         const char *cn = fio_der_parse_string(&value, &len);
@@ -67473,24 +69083,24 @@ FIO_SFUNC int fio___x509_parse_extensions(fio_x509_cert_s *cert,
       return -1;
 
     /* Classify (build OID value once per extension) */
-    fio_u128 ext_oid = fio___der_oid_value(&oid);
-    if (fio___der_oid_eq(ext_oid, FIO_X509_OID_BASIC_CONSTRAINTS))
+    fio_u128 ext_oid = fio_der_oid_value(&oid);
+    if (fio_der_oid_eq(ext_oid, FIO_X509_OID_BASIC_CONSTRAINTS))
       kind = FIO___X509_SEEN_BC;
-    else if (fio___der_oid_eq(ext_oid, FIO_X509_OID_KEY_USAGE))
+    else if (fio_der_oid_eq(ext_oid, FIO_X509_OID_KEY_USAGE))
       kind = FIO___X509_SEEN_KU;
-    else if (fio___der_oid_eq(ext_oid, FIO_X509_OID_SUBJECT_ALT_NAME))
+    else if (fio_der_oid_eq(ext_oid, FIO_X509_OID_SUBJECT_ALT_NAME))
       kind = FIO___X509_SEEN_SAN;
-    else if (fio___der_oid_eq(ext_oid, FIO_X509_OID_EXT_KEY_USAGE))
+    else if (fio_der_oid_eq(ext_oid, FIO_X509_OID_EXT_KEY_USAGE))
       kind = FIO___X509_SEEN_EKU;
-    else if (fio___der_oid_eq(ext_oid, FIO_X509_OID_NAME_CONSTRAINTS))
+    else if (fio_der_oid_eq(ext_oid, FIO_X509_OID_NAME_CONSTRAINTS))
       kind = FIO___X509_SEEN_NC;
     else {
       /* Informational extensions need no processing even when critical
        * (certificate policies: any policy is acceptable to this validator) */
-      if (critical && !fio___der_oid_eq(ext_oid, FIO_X509_OID_SUBJECT_KEY_ID) &&
-          !fio___der_oid_eq(ext_oid, FIO_X509_OID_AUTH_KEY_ID) &&
-          !fio___der_oid_eq(ext_oid, FIO_X509_OID_CRL_DIST_POINTS) &&
-          !fio___der_oid_eq(ext_oid, FIO_X509_OID_CERT_POLICIES))
+      if (critical && !fio_der_oid_eq(ext_oid, FIO_X509_OID_SUBJECT_KEY_ID) &&
+          !fio_der_oid_eq(ext_oid, FIO_X509_OID_AUTH_KEY_ID) &&
+          !fio_der_oid_eq(ext_oid, FIO_X509_OID_CRL_DIST_POINTS) &&
+          !fio_der_oid_eq(ext_oid, FIO_X509_OID_CERT_POLICIES))
         cert->ext_flags |= FIO_X509_EXT_UNKNOWN_CRITICAL;
       continue;
     }
@@ -67556,12 +69166,12 @@ FIO_SFUNC int fio___x509_parse_extensions(fio_x509_cert_s *cert,
       while (fio_der_iterator_next(&it, &e) == 0) {
         if (!FIO___X509_TAG(&e, 0x06))
           return -1;
-        fio_u128 p = fio___der_oid_value(&e);
-        if (fio___der_oid_eq(p, FIO_X509_OID_EKU_SERVER_AUTH))
+        fio_u128 p = fio_der_oid_value(&e);
+        if (fio_der_oid_eq(p, FIO_X509_OID_EKU_SERVER_AUTH))
           cert->ext_flags |= FIO_X509_EXT_EKU_SERVER;
-        else if (fio___der_oid_eq(p, FIO_X509_OID_EKU_CLIENT_AUTH))
+        else if (fio_der_oid_eq(p, FIO_X509_OID_EKU_CLIENT_AUTH))
           cert->ext_flags |= FIO_X509_EXT_EKU_CLIENT;
-        else if (fio___der_oid_eq(p, FIO_X509_OID_EKU_ANY))
+        else if (fio_der_oid_eq(p, FIO_X509_OID_EKU_ANY))
           cert->ext_flags |= FIO_X509_EXT_EKU_ANY;
       }
       if (!FIO___X509_DONE(&it))
@@ -67662,6 +69272,11 @@ SFUNC int fio_x509_parse(fio_x509_cert_s *cert,
     if (fio_der_parse_bit_string(&sig_value, &bits, &bit_len, &unused) != 0 ||
         unused)
       return -1; /* signatures are whole octets */
+#if defined(H___FIO_MLDSA___H)
+    if (cert->signature_algo == FIO_X509_SIGNATURE_MLDSA44 &&
+        bit_len != FIO_MLDSA44_SIGBYTES)
+      return -1; /* RFC 9881 Section 3: the raw 2420 byte signature */
+#endif
     cert->signature = FIO_UBUF_INFO2((uint8_t *)bits, bit_len);
   }
 
@@ -68080,11 +69695,10 @@ SFUNC int fio_x509_verify_signature(const fio_x509_cert_s *cert,
     hash_len = 64;
     break;
   }
-  case FIO_X509_SIGNATURE_ED25519: {
-    /* Ed25519 doesn't pre-hash - the data is hashed internally */
-    /* Verification would be done directly with fio_ed25519_verify */
+  case FIO_X509_SIGNATURE_ED25519:
+  case FIO_X509_SIGNATURE_MLDSA44:
+    /* Ed25519 / pure ML-DSA don't pre-hash: the TBS is passed as is */
     break;
-  }
   default: return -1; /* Unknown algorithm */
   }
 
@@ -68192,6 +69806,22 @@ SFUNC int fio_x509_verify_signature(const fio_x509_cert_s *cert,
 #endif
   }
 
+  case FIO_X509_KEY_MLDSA44: {
+#if defined(H___FIO_MLDSA___H)
+    /* pure ML-DSA-44 over the TBS, empty context (RFC 9881 Section 3). */
+    if (!issuer->pubkey.mldsa44.key.buf ||
+        issuer->pubkey.mldsa44.key.len != FIO_MLDSA44_PUBLICKEYBYTES ||
+        cert->signature_algo != FIO_X509_SIGNATURE_MLDSA44)
+      return -1;
+    return fio_mldsa44_verify(
+        cert->signature,
+        issuer->pubkey.mldsa44.key.buf,
+        (fio_mldsa_msg_s){.msg = cert->tbs, .ctx = FIO_UBUF_INFO0});
+#else
+    return -1;
+#endif
+  }
+
   default: return -1;
   }
 }
@@ -68251,6 +69881,21 @@ FIO_SFUNC int fio___x509_check_issuer(const fio_x509_cert_s *ca) {
   if (ca->has_key_usage && !(ca->key_usage & FIO_X509_KU_KEY_CERT_SIGN))
     return FIO_X509_ERR_KEY_USAGE;
   return FIO_X509_OK;
+}
+
+/** Internal: Key Usage consistent with the subject key's algorithm? ML-DSA
+ * (RFC 9881 Section 5): when present, at least one signing bit and none of
+ * the encipherment / agreement bits. No restriction for other algorithms. */
+FIO_IFUNC int fio___x509_ku_alg_ok(const fio_x509_cert_s *c) {
+  const uint16_t sign = FIO_X509_KU_DIGITAL_SIGNATURE |
+                        FIO_X509_KU_NON_REPUDIATION |
+                        FIO_X509_KU_KEY_CERT_SIGN | FIO_X509_KU_CRL_SIGN;
+  const uint16_t never = FIO_X509_KU_KEY_ENCIPHERMENT |
+                         FIO_X509_KU_DATA_ENCIPHERMENT |
+                         FIO_X509_KU_KEY_AGREEMENT |
+                         FIO_X509_KU_ENCIPHER_ONLY | FIO_X509_KU_DECIPHER_ONLY;
+  return c->key_algo != FIO_X509_KEY_MLDSA44 || !c->has_key_usage ||
+         ((c->key_usage & sign) && !(c->key_usage & never));
 }
 
 /** Internal: Extended Key Usage permits `purpose`? (absent EKU = any) */
@@ -68501,6 +70146,12 @@ SFUNC int fio_x509_verify_chain_purpose(const fio_ubuf_info_s *certs,
       FIO_LOG_DEBUG("X.509 chain: certificate %zu EKU forbids purpose", i);
       return FIO_X509_ERR_KEY_USAGE;
     }
+
+    /* Key Usage must suit the certificate's key algorithm */
+    if (!fio___x509_ku_alg_ok(&chain[i])) {
+      FIO_LOG_DEBUG("X.509 chain: certificate %zu KU invalid for its key", i);
+      return FIO_X509_ERR_KEY_USAGE;
+    }
   }
 
   /* TLS 1.3 signs with the leaf key (RFC 8446 4.4.2.2) */
@@ -68728,7 +70379,7 @@ FIO_SFUNC size_t fio___x509_encode_rdn(uint8_t *buf,
     return 0;
 
   /* AttributeTypeAndValue ::= SEQUENCE { type OID, value ANY } */
-  size_t oid_len = fio___der_encode_oid(NULL, oid);
+  size_t oid_len = fio_der_encode_oid(NULL, oid);
   size_t str_len = fio_der_encode_utf8_string(NULL, value.buf, value.len);
   size_t atv_content = oid_len + str_len;
   size_t atv_len =
@@ -68741,7 +70392,7 @@ FIO_SFUNC size_t fio___x509_encode_rdn(uint8_t *buf,
     size_t offset = 0;
     offset += fio_der_encode_set_header(buf + offset, atv_len);
     offset += fio_der_encode_sequence_header(buf + offset, atv_content);
-    offset += fio___der_encode_oid(buf + offset, oid);
+    offset += fio_der_encode_oid(buf + offset, oid);
     offset += fio_der_encode_utf8_string(buf + offset, value.buf, value.len);
     (void)offset;
   }
@@ -68838,7 +70489,7 @@ FIO_SFUNC size_t fio___x509_encode_validity(uint8_t *buf,
 FIO_SFUNC size_t fio___x509_encode_spki_ed25519(uint8_t *buf,
                                                 const uint8_t pubkey[32]) {
   /* AlgorithmIdentifier for Ed25519: SEQUENCE { OID } (no params) */
-  size_t oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_ED25519);
+  size_t oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_ED25519);
   size_t alg_content = oid_len;
   size_t alg_len =
       fio_der_encode_sequence_header(NULL, alg_content) + alg_content;
@@ -68854,7 +70505,7 @@ FIO_SFUNC size_t fio___x509_encode_spki_ed25519(uint8_t *buf,
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, content_len);
     offset += fio_der_encode_sequence_header(buf + offset, alg_content);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_ED25519);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_ED25519);
     offset += fio_der_encode_bit_string(buf + offset, pubkey, 32, 0);
     (void)offset;
   }
@@ -68866,8 +70517,8 @@ FIO_SFUNC size_t fio___x509_encode_spki_ed25519(uint8_t *buf,
 FIO_SFUNC size_t fio___x509_encode_spki_p256(uint8_t *buf,
                                              const uint8_t pubkey[65]) {
   /* AlgorithmIdentifier: SEQUENCE { ecPublicKey OID, secp256r1 OID } */
-  size_t ec_oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_EC_PUBLIC_KEY);
-  size_t curve_oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_SECP256R1);
+  size_t ec_oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_EC_PUBLIC_KEY);
+  size_t curve_oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_SECP256R1);
   size_t alg_content = ec_oid_len + curve_oid_len;
   size_t alg_len =
       fio_der_encode_sequence_header(NULL, alg_content) + alg_content;
@@ -68883,8 +70534,8 @@ FIO_SFUNC size_t fio___x509_encode_spki_p256(uint8_t *buf,
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, content_len);
     offset += fio_der_encode_sequence_header(buf + offset, alg_content);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_EC_PUBLIC_KEY);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_SECP256R1);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_EC_PUBLIC_KEY);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_SECP256R1);
     offset += fio_der_encode_bit_string(buf + offset, pubkey, 65, 0);
     (void)offset;
   }
@@ -68903,7 +70554,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_basic_constraints(uint8_t *buf,
   size_t octet_len = fio_der_encode_octet_string(NULL, NULL, bc_len);
 
   /* Extension: SEQUENCE { OID, critical BOOLEAN, value OCTET STRING } */
-  size_t oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_BASIC_CONSTRAINTS);
+  size_t oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_BASIC_CONSTRAINTS);
   size_t crit_len = fio_der_encode_boolean(NULL, 1); /* critical = TRUE */
   size_t ext_content = oid_len + crit_len + octet_len;
   size_t total =
@@ -68913,7 +70564,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_basic_constraints(uint8_t *buf,
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, ext_content);
     offset +=
-        fio___der_encode_oid(buf + offset, FIO_X509_OID_BASIC_CONSTRAINTS);
+        fio_der_encode_oid(buf + offset, FIO_X509_OID_BASIC_CONSTRAINTS);
     offset += fio_der_encode_boolean(buf + offset, 1); /* critical */
 
     /* OCTET STRING containing BasicConstraints */
@@ -68967,7 +70618,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_key_usage(uint8_t *buf,
   size_t octet_len = fio_der_encode_octet_string(NULL, NULL, bits_len);
 
   /* Extension: SEQUENCE { OID, critical BOOLEAN, value OCTET STRING } */
-  size_t oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_KEY_USAGE);
+  size_t oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_KEY_USAGE);
   size_t crit_len = fio_der_encode_boolean(NULL, 1); /* critical = TRUE */
   size_t ext_content = oid_len + crit_len + octet_len;
   size_t total =
@@ -68976,7 +70627,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_key_usage(uint8_t *buf,
   if (buf) {
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, ext_content);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_KEY_USAGE);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_KEY_USAGE);
     offset += fio_der_encode_boolean(buf + offset, 1); /* critical */
 
     /* OCTET STRING containing KeyUsage BIT STRING */
@@ -69019,7 +70670,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_san(uint8_t *buf,
   size_t octet_len = fio_der_encode_octet_string(NULL, NULL, san_len);
 
   /* Extension: SEQUENCE { OID, value OCTET STRING } (not critical) */
-  size_t oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_SUBJECT_ALT_NAME);
+  size_t oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_SUBJECT_ALT_NAME);
   size_t ext_content = oid_len + octet_len;
   size_t total =
       fio_der_encode_sequence_header(NULL, ext_content) + ext_content;
@@ -69027,7 +70678,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_san(uint8_t *buf,
   if (buf) {
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, ext_content);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_SUBJECT_ALT_NAME);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_SUBJECT_ALT_NAME);
 
     /* OCTET STRING containing SAN */
     size_t octet_hdr = fio_der_encode_octet_string(buf + offset, NULL, san_len);
@@ -69068,8 +70719,8 @@ FIO_SFUNC size_t fio___x509_encode_ext_eku(uint8_t *buf, int is_ca) {
    * mutual-TLS clients alike.
    */
   size_t eku_content =
-      fio___der_encode_oid(NULL, FIO_X509_OID_EKU_SERVER_AUTH) +
-      fio___der_encode_oid(NULL, FIO_X509_OID_EKU_CLIENT_AUTH);
+      fio_der_encode_oid(NULL, FIO_X509_OID_EKU_SERVER_AUTH) +
+      fio_der_encode_oid(NULL, FIO_X509_OID_EKU_CLIENT_AUTH);
   size_t eku_len =
       fio_der_encode_sequence_header(NULL, eku_content) + eku_content;
 
@@ -69077,7 +70728,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_eku(uint8_t *buf, int is_ca) {
   size_t octet_len = fio_der_encode_octet_string(NULL, NULL, eku_len);
 
   /* Extension: SEQUENCE { OID, value OCTET STRING } (not critical) */
-  size_t oid_len = fio___der_encode_oid(NULL, FIO_X509_OID_EXT_KEY_USAGE);
+  size_t oid_len = fio_der_encode_oid(NULL, FIO_X509_OID_EXT_KEY_USAGE);
   size_t ext_content = oid_len + octet_len;
   size_t total =
       fio_der_encode_sequence_header(NULL, ext_content) + ext_content;
@@ -69085,7 +70736,7 @@ FIO_SFUNC size_t fio___x509_encode_ext_eku(uint8_t *buf, int is_ca) {
   if (buf) {
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, ext_content);
-    offset += fio___der_encode_oid(buf + offset, FIO_X509_OID_EXT_KEY_USAGE);
+    offset += fio_der_encode_oid(buf + offset, FIO_X509_OID_EXT_KEY_USAGE);
 
     /* OCTET STRING containing EKU SEQUENCE */
     size_t octet_hdr = fio_der_encode_octet_string(buf + offset, NULL, eku_len);
@@ -69093,9 +70744,9 @@ FIO_SFUNC size_t fio___x509_encode_ext_eku(uint8_t *buf, int is_ca) {
     size_t eku_off = 0;
     eku_off += fio_der_encode_sequence_header(eku_buf + eku_off, eku_content);
     eku_off +=
-        fio___der_encode_oid(eku_buf + eku_off, FIO_X509_OID_EKU_SERVER_AUTH);
+        fio_der_encode_oid(eku_buf + eku_off, FIO_X509_OID_EKU_SERVER_AUTH);
     eku_off +=
-        fio___der_encode_oid(eku_buf + eku_off, FIO_X509_OID_EKU_CLIENT_AUTH);
+        fio_der_encode_oid(eku_buf + eku_off, FIO_X509_OID_EKU_CLIENT_AUTH);
     (void)eku_off;
     offset += octet_hdr;
     (void)offset;
@@ -69185,7 +70836,7 @@ fio___x509_encode_signature_algo(uint8_t *buf, fio_x509_keypair_type_e type) {
   default: return 0;
   }
 
-  size_t oid_len = fio___der_encode_oid(NULL, oid);
+  size_t oid_len = fio_der_encode_oid(NULL, oid);
   size_t content_len = oid_len;
   if (has_params)
     content_len += fio_der_encode_null(NULL);
@@ -69196,7 +70847,7 @@ fio___x509_encode_signature_algo(uint8_t *buf, fio_x509_keypair_type_e type) {
   if (buf) {
     size_t offset = 0;
     offset += fio_der_encode_sequence_header(buf + offset, content_len);
-    offset += fio___der_encode_oid(buf + offset, oid);
+    offset += fio_der_encode_oid(buf + offset, oid);
     if (has_params)
       offset += fio_der_encode_null(buf + offset);
     (void)offset;
@@ -69474,6 +71125,8 @@ private keys from PEM-encoded files. It supports:
 - PKCS#8 private keys ("PRIVATE KEY" label)
 - Legacy RSA private keys ("RSA PRIVATE KEY" label - PKCS#1)
 - Legacy EC private keys ("EC PRIVATE KEY" label - SEC1)
+- ML-DSA-44 PKCS#8 private keys (RFC 9881), when the FIO_MLDSA module is
+  included: the seed, expandedKey and both formats
 
 PEM format (RFC 7468):
   -----BEGIN <label>-----
@@ -69494,6 +71147,7 @@ typedef enum {
   FIO_PEM_KEY_ECDSA_P256 = 2,
   FIO_PEM_KEY_ED25519 = 3,
   FIO_PEM_KEY_ECDSA_P384 = 4,
+  FIO_PEM_KEY_MLDSA44 = 5, /**< ML-DSA-44 (needs FIO_MLDSA) */
 } fio_pem_key_type_e;
 
 /** Parsed PEM block */
@@ -69547,8 +71201,30 @@ typedef struct {
       uint8_t public_key[32];  /**< Ed25519 public key (optional) */
       int has_public_key;      /**< 1 if public_key is populated */
     } ed25519;
+    /** ML-DSA-44 (RFC 9881). Sizes are FIO_MLDSA44_SECRETKEYBYTES,
+     * FIO_MLDSA44_PUBLICKEYBYTES and FIO_MLDSA44_SEEDBYTES; the member exists
+     * in every build so the layout doesn't depend on FIO_MLDSA. */
+    struct {
+      uint8_t sk[2560]; /**< expanded secret key (FIPS 204 skEncode) */
+      uint8_t pk[1312]; /**< public key, always derived and checked */
+      uint8_t seed[32]; /**< seed (xi), valid when `has_seed` is set */
+      uint8_t has_seed; /**< 1 for the seed and both formats */
+    } mldsa44;
   };
 } fio_pem_private_key_s;
+
+FIO_ASSERT_STATIC(sizeof(((fio_pem_private_key_s *)0)->mldsa44) <=
+                      sizeof(((fio_pem_private_key_s *)0)->rsa),
+                  "the ML-DSA-44 key must not grow fio_pem_private_key_s");
+#if defined(H___FIO_MLDSA___H)
+FIO_ASSERT_STATIC(sizeof(((fio_pem_private_key_s *)0)->mldsa44.sk) ==
+                          FIO_MLDSA44_SECRETKEYBYTES &&
+                      sizeof(((fio_pem_private_key_s *)0)->mldsa44.pk) ==
+                          FIO_MLDSA44_PUBLICKEYBYTES &&
+                      sizeof(((fio_pem_private_key_s *)0)->mldsa44.seed) ==
+                          FIO_MLDSA44_SEEDBYTES,
+                  "fio_pem_private_key_s.mldsa44 sizes");
+#endif
 
 /* *****************************************************************************
 PEM Parser API
@@ -69614,6 +71290,14 @@ SFUNC void fio_pem_certificate_free(fio_x509_cert_s *cert);
  * EC keys may be P-256 (`FIO_PEM_KEY_ECDSA_P256`) or P-384
  * (`FIO_PEM_KEY_ECDSA_P384`); the curve comes from the namedCurve OID or,
  * when a legacy SEC1 key omits it, from the scalar length (32 / 48 bytes).
+ *
+ * With the FIO_MLDSA module, PKCS#8 ML-DSA-44 keys (`FIO_PEM_KEY_MLDSA44`,
+ * RFC 9881) load from the seed, expandedKey or both formats. The public key
+ * is always derived and checked (see the module documentation); without the
+ * module such keys are rejected as an unknown algorithm.
+ *
+ * A non-NULL `key` is zeroed first, so it holds no key material after any
+ * failure (and no stale fields from a previous key after success).
  *
  * @param key Output private key structure
  * @param pem_data PEM-encoded private key data
@@ -70130,10 +71814,10 @@ FIO_SFUNC int fio___pem_parse_ec_private_key(fio_pem_private_key_s *key,
     if (fio_der_iterator_next(&it, &e) ||
         fio___pem_der_whole(&inner, e.data, e.len, 0x06))
       return -1;
-    oid_val = fio___der_oid_value(&inner);
-    if (fio___der_oid_eq(oid_val, FIO_X509_OID_SECP256R1))
+    oid_val = fio_der_oid_value(&inner);
+    if (fio_der_oid_eq(oid_val, FIO_X509_OID_SECP256R1))
       named = FIO_PEM_KEY_ECDSA_P256;
-    else if (fio___der_oid_eq(oid_val, FIO_X509_OID_SECP384R1))
+    else if (fio_der_oid_eq(oid_val, FIO_X509_OID_SECP384R1))
       named = FIO_PEM_KEY_ECDSA_P384;
     else
       return -1;
@@ -70189,6 +71873,89 @@ FIO_SFUNC int fio___pem_parse_ec_private_key(fio_pem_private_key_s *key,
 }
 
 /* *****************************************************************************
+Implementation - ML-DSA-44 Private Key Parsing (RFC 9881)
+***************************************************************************** */
+#if defined(H___FIO_MLDSA___H) && defined(H___FIO_DER___H)
+
+/**
+ * Loads an ML-DSA-44 privateKey CHOICE (RFC 9881 Section 6). `der` / `len`
+ * hold the contents of the PKCS#8 privateKey OCTET STRING, which must be
+ * exactly one minimally encoded CHOICE (the lengths are fixed):
+ *
+ *   seed        [0] IMPLICIT OCTET STRING (SIZE (32))   80 20 ...
+ *   expandedKey OCTET STRING (SIZE (2560))              04 82 0A 00 ...
+ *   both        SEQUENCE { seed OCTET STRING (32),       30 82 0A 26
+ *                          expandedKey OCTET STRING (2560) }
+ *
+ * seed: the key pair is derived (KeyGen_internal). expandedKey: the public
+ * key is derived with `fio_mldsa44_public_key` (s1 / s2 range, t0 and tr
+ * checks; K is not checkable). both: the key pair is derived from the seed
+ * and the derived expanded key must equal the stored one byte for byte.
+ * A v2 publicKey (`pub`, its whole TLV) must be the derived public key:
+ * 81 82 05 21 00 || pk.
+ *
+ * Precondition: `key` is zeroed (`fio_pem_parse_private_key` does so).
+ * Malformed encodings are rejected before `key` is written; once it is
+ * written, any failure wipes the ML-DSA fields and resets the type.
+ */
+FIO_SFUNC int fio___pem_parse_mldsa44(fio_pem_private_key_s *key,
+                                      const uint8_t *der,
+                                      size_t len,
+                                      const uint8_t *pub,
+                                      size_t pub_len) {
+  static const uint8_t h_seed[] = {0x80, 0x20};
+  static const uint8_t h_exp[] = {0x04, 0x82, 0x0A, 0x00};
+  static const uint8_t h_both[] = {0x30, 0x82, 0x0A, 0x26, 0x04, 0x20};
+  static const uint8_t h_pub[] = {0x81, 0x82, 0x05, 0x21, 0x00};
+  const uint8_t *seed = NULL, *expanded = NULL;
+  uint8_t diff = 0;
+  if (len == 2 + FIO_MLDSA44_SEEDBYTES && !FIO_MEMCMP(der, h_seed, 2)) {
+    seed = der + 2;
+  } else if (len == 4 + FIO_MLDSA44_SECRETKEYBYTES &&
+             !FIO_MEMCMP(der, h_exp, 4)) {
+    expanded = der + 4;
+  } else if (len == 6 + FIO_MLDSA44_SEEDBYTES + 4 +
+                        FIO_MLDSA44_SECRETKEYBYTES &&
+             !FIO_MEMCMP(der, h_both, 6) &&
+             !FIO_MEMCMP(der + 6 + FIO_MLDSA44_SEEDBYTES, h_exp, 4)) {
+    seed = der + 6;
+    expanded = der + 6 + FIO_MLDSA44_SEEDBYTES + 4;
+  } else {
+    return -1;
+  }
+  if (pub && (pub_len != 5 + FIO_MLDSA44_PUBLICKEYBYTES ||
+              FIO_MEMCMP(pub, h_pub, 5)))
+    return -1;
+
+  key->type = FIO_PEM_KEY_MLDSA44;
+  if (seed) {
+    if (fio_mldsa44_keypair_derand(key->mldsa44.pk, key->mldsa44.sk, seed))
+      goto fail;
+    FIO_MEMCPY(key->mldsa44.seed, seed, FIO_MLDSA44_SEEDBYTES);
+    key->mldsa44.has_seed = 1;
+    if (expanded) {
+      for (size_t i = 0; i < FIO_MLDSA44_SECRETKEYBYTES; ++i)
+        diff |= (uint8_t)(key->mldsa44.sk[i] ^ expanded[i]);
+      if (diff)
+        goto fail;
+    }
+  } else {
+    FIO_MEMCPY(key->mldsa44.sk, expanded, FIO_MLDSA44_SECRETKEYBYTES);
+    if (fio_mldsa44_public_key(key->mldsa44.pk, key->mldsa44.sk))
+      goto fail;
+  }
+  if (pub &&
+      FIO_MEMCMP(pub + 5, key->mldsa44.pk, FIO_MLDSA44_PUBLICKEYBYTES))
+    goto fail;
+  return 0;
+fail:
+  fio_secure_zero(&key->mldsa44, sizeof(key->mldsa44));
+  key->type = FIO_PEM_KEY_UNKNOWN;
+  return -1;
+}
+#endif /* H___FIO_MLDSA___H && H___FIO_DER___H */
+
+/* *****************************************************************************
 Implementation - PKCS#8 Private Key Parsing
 ***************************************************************************** */
 
@@ -70215,6 +71982,8 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
   fio_der_element_s seq, alg, oid, params, priv, e;
   fio_der_iterator_s it, alg_it;
   int has_params = 0;
+  const uint8_t *pub = NULL; /* v2 publicKey TLV (tag, length, value) */
+  size_t pub_len = 0;
   if (!key || fio___pem_der_whole(&seq, der, der_len, 0x30))
     return -1;
   fio_der_iterator_init(&it, &seq);
@@ -70242,34 +72011,36 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
   if (fio___pem_der_peek(&it) == 0xA0 && fio_der_iterator_next(&it, &e))
     return -1;
   if (fio___pem_der_peek(&it) == 0x81) {
+    pub = it.pos;
     if (version != 1 || fio_der_iterator_next(&it, &e) || !e.len || e.data[0])
       return -1;
+    pub_len = (size_t)((e.data + e.len) - pub);
   }
   if (!fio___pem_der_done(&it))
     return -1;
 
-  fio_u128 oid_val = fio___der_oid_value(&oid);
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
+  fio_u128 oid_val = fio_der_oid_value(&oid);
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_RSA_ENCRYPTION)) {
     /* parameters: NULL (RFC 8017), tolerate absence */
     if (has_params && (params.tag != 0x05 || params.len))
       return -1;
     return fio___pem_parse_rsa_private_key(key, priv.data, priv.len);
   }
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_EC_PUBLIC_KEY)) {
     /* parameters: namedCurve, secp256r1 or secp384r1 (RFC 5480) */
     fio_pem_key_type_e curve = FIO_PEM_KEY_UNKNOWN;
     if (!has_params || params.tag != 0x06)
       return -1;
-    if (fio___der_oid_eq(fio___der_oid_value(&params), FIO_X509_OID_SECP256R1))
+    if (fio_der_oid_eq(fio_der_oid_value(&params), FIO_X509_OID_SECP256R1))
       curve = FIO_PEM_KEY_ECDSA_P256;
-    else if (fio___der_oid_eq(fio___der_oid_value(&params),
+    else if (fio_der_oid_eq(fio_der_oid_value(&params),
                               FIO_X509_OID_SECP384R1))
       curve = FIO_PEM_KEY_ECDSA_P384;
     else
       return -1;
     return fio___pem_parse_ec_private_key(key, priv.data, priv.len, curve);
   }
-  if (fio___der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ED25519)) {
     /* parameters MUST be absent; CurvePrivateKey ::= OCTET STRING (RFC 8410).
      * An optional v2 publicKey is not imported (callers derive it). */
     fio_der_element_s seed;
@@ -70281,6 +72052,16 @@ FIO_SFUNC int fio___pem_parse_pkcs8(fio_pem_private_key_s *key,
     key->ed25519.has_public_key = 0;
     return 0;
   }
+#if defined(H___FIO_MLDSA___H)
+  if (fio_der_oid_eq(oid_val, FIO_X509_OID_ML_DSA_44)) {
+    /* parameters MUST be absent, NULL included (RFC 9881 Section 2) */
+    if (has_params)
+      return -1;
+    return fio___pem_parse_mldsa44(key, priv.data, priv.len, pub, pub_len);
+  }
+#endif /* without FIO_MLDSA: an unknown algorithm */
+  (void)pub; /* used by ML-DSA-44 only */
+  (void)pub_len;
   return -1; /* Unknown algorithm */
 #endif
 }
@@ -70292,10 +72073,11 @@ Implementation - Main Private Key Parser
 SFUNC int fio_pem_parse_private_key(fio_pem_private_key_s *key,
                                     const char *pem_data,
                                     size_t pem_len) {
-  if (!key || !pem_data || pem_len == 0)
+  if (!key)
     return -1;
-
-  FIO_MEMSET(key, 0, sizeof(*key));
+  FIO_MEMSET(key, 0, sizeof(*key)); /* every failure leaves `key` zeroed */
+  if (!pem_data || pem_len == 0)
+    return -1;
 
   /* Allocate buffer for DER data */
   size_t der_buf_len = pem_len;
@@ -85318,7 +87100,7 @@ typedef struct {
 static fio___brotli_dict_entry_s
     fio___brotli_dict_ht[FIO___BROTLI_DICT_HASH_SIZE * 2];
 static int fio___brotli_dict_ht_ready = 0;
-static fio_lock_i fio___brotli_dict_ht_lock = FIO_LOCK_INIT;
+static fio_lock_line_s fio___brotli_dict_ht_lock = {FIO_LOCK_INIT};
 
 FIO_IFUNC uint32_t fio___brotli_dict_hash4(const uint8_t *p) {
   uint32_t h = fio_buf2u32_le(p);
@@ -85332,9 +87114,9 @@ FIO_SFUNC void fio___brotli_dict_ht_build(void) {
   fio_atomic_load(ready, &fio___brotli_dict_ht_ready);
   if (ready)
     return;
-  fio_lock(&fio___brotli_dict_ht_lock);
+  fio_lock(&fio___brotli_dict_ht_lock.lock);
   if (fio___brotli_dict_ht_ready) {
-    fio_unlock(&fio___brotli_dict_ht_lock);
+    fio_unlock(&fio___brotli_dict_ht_lock.lock);
     return;
   }
   FIO_MEMSET(fio___brotli_dict_ht, 0, sizeof(fio___brotli_dict_ht));
@@ -85362,7 +87144,7 @@ FIO_SFUNC void fio___brotli_dict_ht_build(void) {
     }
   }
   fio_atomic_or(&fio___brotli_dict_ht_ready, 1);
-  fio_unlock(&fio___brotli_dict_ht_lock);
+  fio_unlock(&fio___brotli_dict_ht_lock.lock);
 }
 
 /**
@@ -91539,6 +93321,8 @@ typedef enum {
   FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 = 0x0804,
   FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA384 = 0x0805,
   FIO_TLS13_SIGNATURE_ED25519 = 0x0807,
+  /** ML-DSA-44 (draft-ietf-tls-mldsa-06); used only with FIO_MLDSA. */
+  FIO_TLS13_SIGNATURE_MLDSA44 = 0x0904,
 } fio_tls13_signature_algo_e;
 
 /** TLS 1.3 Protocol Version Constants */
@@ -91823,6 +93607,9 @@ SFUNC int fio_tls13_parse_certificate(fio_tls13_certificate_s *out,
 
 /**
  * Parse CertificateVerify message.
+ *
+ * The signature must end the message exactly (RFC 8446 4.4.3): missing or
+ * trailing bytes fail.
  *
  * Returns: 0 on success, -1 on error.
  */
@@ -93204,7 +94991,10 @@ FIO_SFUNC size_t fio___tls13_write_ext_supported_groups(uint8_t *out,
 
 /* Signature schemes we verify (client and server side, RFC 8446 4.2.3):
  * every CertificateVerify scheme we accept, plus rsa_pkcs1_* which are
- * accepted only for certificate signatures (rejected in CertificateVerify). */
+ * accepted only for certificate signatures (rejected in CertificateVerify).
+ * We send no `signature_algorithms_cert`, so this list also names the
+ * certificate signatures we accept; mldsa44 covers both uses
+ * (draft-ietf-tls-mldsa-06 Section 3). */
 static const uint16_t fio___tls13_sig_algos[] = {
     FIO_TLS13_SIGNATURE_ED25519,
     FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
@@ -93212,9 +95002,16 @@ static const uint16_t fio___tls13_sig_algos[] = {
     FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256,
     FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA384,
     FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA256,
-    FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA384};
+    FIO_TLS13_SIGNATURE_RSA_PKCS1_SHA384,
+#if defined(H___FIO_MLDSA___H)
+    FIO_TLS13_SIGNATURE_MLDSA44,
+#endif
+};
 #define FIO___TLS13_SIG_ALGOS_COUNT                                            \
   (sizeof(fio___tls13_sig_algos) / sizeof(fio___tls13_sig_algos[0]))
+/* ClientHello scratch buffers reserve 32 bytes for this extension. */
+FIO_ASSERT_STATIC(6 + 2 * FIO___TLS13_SIG_ALGOS_COUNT <= 32,
+                  "TLS 1.3 signature_algorithms extension too long");
 
 /* Internal: 1 if `scheme` is one of `fio___tls13_sig_algos`. Peer lists are
  * filtered with it, so unknown schemes can't crowd ours out of the fixed
@@ -93229,11 +95026,11 @@ FIO_IFUNC int fio___tls13_sig_algo_known(uint16_t scheme) {
 /* Internal: the CertificateVerify scheme for a local key, honouring the
  * peer's `signature_algorithms` (RFC 8446 4.4.2.2 / 4.4.3).
  *
- * `key_algo` is the scheme configured for the key and names its type. An EC
- * or Ed25519 key has exactly one TLS 1.3 scheme (P-256: 0x0403, P-384:
- * 0x0503, Ed25519: 0x0807); an RSA key signs RSA-PSS (rsae) with SHA-256 or
- * SHA-384, the configured hash preferred. Returns the scheme, or 0 if the
- * peer accepts none of them. */
+ * `key_algo` is the scheme configured for the key and names its type. An EC,
+ * Ed25519 or ML-DSA-44 key has exactly one TLS 1.3 scheme (P-256: 0x0403,
+ * P-384: 0x0503, Ed25519: 0x0807, ML-DSA-44: 0x0904); an RSA key signs RSA-PSS
+ * (rsae) with SHA-256 or SHA-384, the configured hash preferred. Returns the
+ * scheme, or 0 if the peer accepts none of them. */
 FIO_SFUNC uint16_t fio___tls13_sig_select(uint16_t key_algo,
                                           const uint16_t *peer,
                                           size_t peer_count) {
@@ -93975,8 +95772,8 @@ SFUNC int fio_tls13_parse_certificate_verify(
   uint16_t sig_len = fio___tls13_read_u16(p);
   p += 2;
 
-  /* Signature data */
-  if (p + sig_len > end)
+  /* Signature data: exactly the rest of the message */
+  if ((size_t)(end - p) != sig_len)
     return -1;
   out->signature.buf = (unsigned char *)p;
   out->signature.len = sig_len;
@@ -94700,10 +96497,10 @@ FIO_IFUNC const char *fio_tls13_client_alpn_get(fio_tls13_client_s *client) {
  * When the server requests client authentication (CertificateRequest),
  * the client will send this certificate and sign with the private key. The
  * signature scheme is chosen from the server's `signature_algorithms` like
- * the server's own (EC and Ed25519 keys have one scheme each, RSA keys sign
- * RSA-PSS (rsae) with SHA-256 or SHA-384, `algo`'s hash preferred). If the
- * server accepts none, the client sends an empty Certificate instead (RFC
- * 8446 4.4.2.3).
+ * the server's own (EC, Ed25519 and ML-DSA-44 keys have one scheme each,
+ * RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384, `algo`'s hash
+ * preferred). If the server accepts none, the client sends an empty
+ * Certificate instead (RFC 8446 4.4.2.3).
  *
  * Sends only `cert`; use `fio_tls13_client_set_cert_chain` to also send
  * intermediate certificates. The data is referenced, not copied, and must
@@ -94714,12 +96511,14 @@ FIO_IFUNC const char *fio_tls13_client_alpn_get(fio_tls13_client_s *client) {
  * @param private_key Private key in the `fio_tls13_server_set_private_key`
  *                    format (Ed25519: 32 byte seed, P-256: 32 byte scalar,
  *                    P-384: 48 byte scalar, RSA: length-prefixed
- *                    `[n_len:4][n][d_len:4][d]...`)
+ *                    `[n_len:4][n][d_len:4][d]...`, ML-DSA-44: 2560 byte
+ *                    expanded secret key)
  * @param algo        Signature scheme naming the key type
  *                    (FIO_TLS13_SIGNATURE_ED25519,
  *                    FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
  *                    FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384,
- *                    FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384)
+ *                    FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384,
+ *                    FIO_TLS13_SIGNATURE_MLDSA44 with FIO_MLDSA)
  */
 FIO_IFUNC void fio_tls13_client_set_cert(fio_tls13_client_s *client,
                                          fio_ubuf_info_s cert,
@@ -94927,10 +96726,27 @@ FIO_SFUNC int fio___tls13_write_certificate(uint8_t *out,
 
 /* Largest ServerHello (X25519MLKEM768 key share) */
 #define FIO___TLS13_SERVER_HELLO_MAX 1536
+/* Largest CertificateVerify signature: RSA-4096 or ML-DSA-44 (2420 bytes). */
+#if defined(H___FIO_MLDSA___H)
+#define FIO___TLS13_SIG_MAX                                                    \
+  (FIO_MLDSA44_SIGBYTES > FIO_RSA_MAX_BYTES ? FIO_MLDSA44_SIGBYTES             \
+                                            : FIO_RSA_MAX_BYTES)
+#else
+#define FIO___TLS13_SIG_MAX FIO_RSA_MAX_BYTES
+#endif
 /* Handshake bytes of a flight besides the Certificate message: its
  * EncryptedExtensions (ALPN), CertificateRequest, CertificateVerify (largest
- * signature: RSA-4096) and Finished. */
-#define FIO___TLS13_FLIGHT_EXTRA (1024 + FIO_RSA_MAX_BYTES)
+ * signature: FIO___TLS13_SIG_MAX) and Finished. */
+#define FIO___TLS13_FLIGHT_EXTRA (1024 + FIO___TLS13_SIG_MAX)
+/* EncryptedExtensions (<= 300 bytes: ALPN <= 262), CertificateRequest
+ * (32 byte context, every scheme we accept), the CertificateVerify header
+ * and Finished fit beside the largest signature. Additive (small constants):
+ * a subtraction would wrap when FLIGHT_EXTRA < SIG_MAX. */
+FIO_ASSERT_STATIC(300 + (4 + 1 + 32 + 2 + 6 + 2 * FIO___TLS13_SIG_ALGOS_COUNT) +
+                          (4 + 2 + 2) + (4 + FIO_TLS13_MAX_HASH_LEN) +
+                          FIO___TLS13_SIG_MAX <=
+                      FIO___TLS13_FLIGHT_EXTRA,
+                  "TLS 1.3 flight slack too small");
 /* Flights up to this size are built on the stack (no allocation). */
 #define FIO___TLS13_FLIGHT_STACK 8192
 
@@ -95046,7 +96862,9 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
   content[64 + 33] = 0x00;
   FIO_MEMCPY(content + 64 + 33 + 1, transcript_hash, hash_len);
 
-  uint8_t signature[FIO_RSA_MAX_BYTES]; /* largest: RSA-4096 */
+  uint8_t signature[FIO_RSA_MAX_BYTES]; /* largest on the stack: RSA-4096 */
+  uint8_t *sig = signature;
+  size_t sig_cap = sizeof(signature);
   size_t sig_len = 0;
   int r = -1;
 
@@ -95113,21 +96931,34 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
     break;
   }
 #endif /* H___FIO_RSA___H */
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44: {
+    /* Pure ML-DSA-44 (FIPS 204 Algorithm 2) over the content with an empty
+     * context (draft-ietf-tls-mldsa-06 Section 3). The 2420 byte signature
+     * is written in place, after the header, rather than on the stack. */
+    if (key.len != FIO_MLDSA44_SECRETKEYBYTES ||
+        out_capacity < 8 + FIO_MLDSA44_SIGBYTES)
+      break;
+    sig = out + 8;
+    sig_cap = FIO_MLDSA44_SIGBYTES;
+    r = fio_mldsa44_sign(
+        sig,
+        key.buf,
+        (fio_mldsa_msg_s){.msg = FIO_UBUF_INFO2(content, content_len)});
+    sig_len = FIO_MLDSA44_SIGBYTES;
+    break;
+  }
+#endif /* H___FIO_MLDSA___H */
   default: break;
   }
-  if (r || !sig_len || sig_len > sizeof(signature)) {
+  /* scheme(2) + sig_len(2) + sig */
+  size_t body_len = 2 + 2 + sig_len;
+  if (r || !sig_len || sig_len > sig_cap || out_capacity < 4 + body_len) {
     FIO_LOG_DEBUG2("TLS 1.3 %s: CertificateVerify signing failed "
                    "(scheme 0x%04x, key length %zu)",
                    role,
                    scheme,
                    key.len);
-    fio_secure_zero(signature, sizeof(signature));
-    return -1;
-  }
-
-  /* scheme(2) + sig_len(2) + sig */
-  size_t body_len = 2 + 2 + sig_len;
-  if (out_capacity < 4 + body_len) {
     fio_secure_zero(signature, sizeof(signature));
     return -1;
   }
@@ -95140,7 +96971,8 @@ FIO_SFUNC int fio___tls13_write_certificate_verify(
   p += 2;
   fio___tls13_write_u16(p, (uint16_t)sig_len);
   p += 2;
-  FIO_MEMCPY(p, signature, sig_len);
+  if (sig != p)
+    FIO_MEMCPY(p, sig, sig_len);
   fio_secure_zero(signature, sizeof(signature));
 
   FIO_LOG_DEBUG2("TLS 1.3 %s: CertificateVerify scheme=0x%04x sig_len=%zu",
@@ -96140,6 +97972,30 @@ FIO_SFUNC int fio___tls13_process_certificate(fio_tls13_client_s *client,
   return 0;
 }
 
+#if defined(H___FIO_X509___H) && defined(H___FIO_MLDSA___H)
+/* Internal: verifies an mldsa44 CertificateVerify signature over `content`
+ * (both peers): the leaf key must be ML-DSA-44 and the signature exactly
+ * 2420 bytes; pure ML-DSA-44 (FIPS 204 Algorithm 3), empty context
+ * (draft-ietf-tls-mldsa-06 Section 3). Returns 0 when valid, else -1. */
+FIO_SFUNC int fio___tls13_mldsa44_cv_verify(const fio_x509_cert_s *leaf,
+                                            const uint8_t *sig,
+                                            size_t sig_len,
+                                            const uint8_t *content,
+                                            size_t content_len) {
+  if (leaf->key_algo != FIO_X509_KEY_MLDSA44 ||
+      leaf->pubkey.mldsa44.key.len != FIO_MLDSA44_PUBLICKEYBYTES ||
+      !leaf->pubkey.mldsa44.key.buf || sig_len != FIO_MLDSA44_SIGBYTES) {
+    FIO_LOG_DEBUG2("TLS 1.3: ML-DSA-44 signature/key mismatch");
+    return -1;
+  }
+  return fio_mldsa44_verify(
+      FIO_UBUF_INFO2((uint8_t *)sig, sig_len),
+      leaf->pubkey.mldsa44.key.buf,
+      (fio_mldsa_msg_s){.msg =
+                            FIO_UBUF_INFO2((uint8_t *)content, content_len)});
+}
+#endif /* H___FIO_X509___H && H___FIO_MLDSA___H */
+
 #if defined(H___FIO_X509___H) && defined(H___FIO_RSA___H)
 /* Internal: Verify CertificateVerify signature per RFC 8446 Section 4.4.3
  * NOTE: Requires FIO_X509 and FIO_RSA modules to be included. */
@@ -96200,7 +98056,10 @@ FIO_SFUNC int fio___tls13_verify_cv_signature(fio_tls13_client_s *client,
     break;
   }
   case FIO_TLS13_SIGNATURE_ED25519:
-    /* Ed25519 does not pre-hash the message */
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+#endif
+    /* Ed25519 and ML-DSA do not pre-hash the message */
     expected_hash_len = 0;
     rsa_hash_alg = FIO_RSA_HASH_SHA256; /* unused */
     break;
@@ -96308,6 +98167,18 @@ FIO_SFUNC int fio___tls13_verify_cv_signature(fio_tls13_client_s *client,
     return -1;
 #endif
   }
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+    if (fio___tls13_mldsa44_cv_verify(cert,
+                                      signature,
+                                      sig_len,
+                                      signed_content,
+                                      signed_content_len)) {
+      FIO_LOG_DEBUG2("TLS 1.3: ML-DSA-44 signature verification failed");
+      return -1;
+    }
+    break;
+#endif
   default: return -1;
   }
 
@@ -97555,19 +99426,22 @@ SFUNC void fio_tls13_server_set_cert_chain(fio_tls13_server_s *server,
  * Set private key for server authentication.
  *
  * `algo` names the key type; the CertificateVerify scheme is chosen per
- * handshake from the client's `signature_algorithms`: EC and Ed25519 keys
- * have one scheme each, RSA keys sign RSA-PSS (rsae) with SHA-256 or SHA-384
- * (`algo`'s hash preferred). A client accepting none fails the handshake.
+ * handshake from the client's `signature_algorithms`: EC, Ed25519 and
+ * ML-DSA-44 keys have one scheme each, RSA keys sign RSA-PSS (rsae) with
+ * SHA-256 or SHA-384 (`algo`'s hash preferred). A client accepting none fails
+ * the handshake.
  *
  * @param server Server context
  * @param key    Private key data (Ed25519: 32 byte seed, P-256: 32 byte
  *               scalar, P-384: 48 byte scalar, RSA: length-prefixed
  *               `[n_len:4][n][d_len:4][d]`, optionally followed by
- *               `e, p, q, dP, dQ, qInv` in the same form)
+ *               `e, p, q, dP, dQ, qInv` in the same form, ML-DSA-44: 2560
+ *               byte expanded secret key)
  * @param algo   Signature scheme (FIO_TLS13_SIGNATURE_ED25519,
  *               FIO_TLS13_SIGNATURE_ECDSA_SECP256R1_SHA256,
  *               FIO_TLS13_SIGNATURE_ECDSA_SECP384R1_SHA384,
- *               FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384)
+ *               FIO_TLS13_SIGNATURE_RSA_PSS_RSAE_SHA256 / _SHA384,
+ *               FIO_TLS13_SIGNATURE_MLDSA44 with FIO_MLDSA)
  */
 SFUNC void fio_tls13_server_set_private_key(fio_tls13_server_s *server,
                                             fio_ubuf_info_s key,
@@ -99174,7 +101048,8 @@ FIO_SFUNC int fio___tls13_server_verify_client_certificate_verify(
   uint16_t sig_scheme = ((uint16_t)body[0] << 8) | body[1];
   uint16_t sig_len = ((uint16_t)body[2] << 8) | body[3];
 
-  if (4 + (size_t)sig_len > body_len) {
+  /* the signature must end the message exactly */
+  if (4 + (size_t)sig_len != body_len) {
     fio___tls13_server_set_error(server,
                                  FIO_TLS13_ALERT_LEVEL_FATAL,
                                  FIO_TLS13_ALERT_DECODE_ERROR);
@@ -99332,6 +101207,16 @@ FIO_SFUNC int fio___tls13_server_verify_client_certificate_verify(
       verified = 1;
     break;
   }
+
+#if defined(H___FIO_MLDSA___H)
+  case FIO_TLS13_SIGNATURE_MLDSA44:
+    verified = !fio___tls13_mldsa44_cv_verify(&leaf,
+                                              signature,
+                                              sig_len,
+                                              signed_content,
+                                              signed_content_len);
+    break;
+#endif
 
   default:
     FIO_LOG_DEBUG2("TLS 1.3 Server: unsupported signature scheme: 0x%04x",
@@ -109219,7 +111104,7 @@ IFUNC void *fio_io_tls_set(fio_io_s *io, void *tls);
 /** Returns the `tls` pointer associated with the IO. */
 IFUNC void *fio_io_tls(fio_io_s *io);
 
-/** Returns the socket file descriptor (fd) associated with the IO. */
+/** Returns the IO's socket fd, or FIO_SOCKET_INVALID if IO is NULL. */
 IFUNC fio_socket_i fio_io_fd(fio_io_s *io);
 
 /**
@@ -110275,10 +112160,12 @@ typedef struct {
 } fio___io_pid_s;
 
 static struct FIO___IO_S {
+  FIO_ALIGN(64) fio_queue_s queue;
+  /* internal: performed before each `queue` task (touch, worker spawning) */
+  FIO_ALIGN(64) fio_queue_s urgent;
   fio_poll_s poll;
   int64_t tick;
   int64_t time_ms;
-  fio_queue_s queue;
   uint32_t flags;
   uint16_t workers;
   uint8_t is_worker;
@@ -110330,6 +112217,21 @@ FIO_IFUNC void fio___io_assert_io_thread(void) {
 #else
 #define FIO___IO_ASSERT_IO_THREAD() ((void)0)
 #endif
+
+/* Performs the urgent queue before each regular task, until both are empty.
+ */
+FIO_SFUNC void fio___io_queue_perform_all(void) {
+  do {
+    if (!fio_queue_is_empty(&FIO___IO.urgent))
+      fio_queue_perform_all(&FIO___IO.urgent);
+  } while (!fio_queue_perform(&FIO___IO.queue));
+}
+
+/* Returns true if both reactor queues appear empty. */
+FIO_IFUNC bool fio___io_queue_is_empty(void) {
+  return fio_queue_is_empty(&FIO___IO.urgent) &&
+         fio_queue_is_empty(&FIO___IO.queue);
+}
 
 FIO_IFUNC void fio___io_defer_no_wakeup(void (*task)(void *, void *),
                                         void *udata1,
@@ -110747,8 +112649,10 @@ FIO_DEF_GETSET_FUNC(IFUNC, fio_io, fio_io_s, void *, udata, FIO_NOOP_FN)
 /* Get/Set the IO's `tls` context pointer */
 FIO_DEF_GETSET_FUNC(IFUNC, fio_io, fio_io_s, void *, tls, FIO_NOOP_FN)
 
-/** Returns the socket file descriptor (fd) associated with the IO. */
-IFUNC fio_socket_i fio_io_fd(fio_io_s *io) { return io->fd; }
+/** Returns the IO's socket fd, or FIO_SOCKET_INVALID if IO is NULL. */
+IFUNC fio_socket_i fio_io_fd(fio_io_s *io) {
+  return io ? io->fd : FIO_SOCKET_INVALID;
+}
 
 /** Returns the next peer information item for the connection. */
 IFUNC int fio_io_peer_info_next(fio_io_s *io, fio_x509_cert_s *dest) {
@@ -110770,10 +112674,7 @@ FIO_SFUNC void fio___io_touch(void *io_, void *ignr_) {
 /* Resets a socket's timeout counter. */
 SFUNC void fio_io_touch(fio_io_s *io) {
   if (!(fio_atomic_or(&io->flags, FIO___IO_FLAG_TOUCH) & FIO___IO_FLAG_TOUCH))
-    fio_queue_push_urgent(&FIO___IO.queue,
-                          fio___io_touch,
-                          fio___io_dup2(io),
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_touch, fio___io_dup2(io), NULL);
 }
 
 /**
@@ -112156,13 +114057,13 @@ Managing data after a fork / at exit
 FIO_SFUNC void fio___io_drain_all(void) {
   uint32_t pending;
   do {
-    fio_queue_perform_all(&FIO___IO.queue);
+    fio___io_queue_perform_all();
     FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
       fio_queue_perform_all(&a->queue);
     }
-    pending = fio_queue_count(&FIO___IO.queue);
+    pending = !fio___io_queue_is_empty();
     FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
-      pending |= fio_queue_count(&a->queue);
+      pending |= !fio_queue_is_empty(&a->queue);
     }
   } while (pending);
 }
@@ -112173,7 +114074,7 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
   FIO___IO.io_thread = 0; /* forked child has a new reactor thread */
   fio___io_last_tick_update(NULL, NULL);
   FIO___IO.lock = FIO___LOCK_INIT; /* better leak the lock, avoid UB */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO_LIST_EACH(fio_io_protocol_s,
                 reserved.protocols,
                 &FIO___IO.protocols,
@@ -112182,7 +114083,8 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
       fio_io_close_now(io);
     }
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
+  fio_queue_destroy(&FIO___IO.urgent);
   fio_queue_destroy(&FIO___IO.queue);
   FIO___IO.pids = FIO_LIST_INIT(FIO___IO.pids);
 }
@@ -112194,14 +114096,21 @@ FIO_SFUNC void fio___io_after_fork(void *ignr_) {
  * state (no consumers; routed to the IO queue). Pending inherited async tasks
  * are kept: they run on the child's reactor start (`fio___io_async_start`) or
  * by the drain at exit. Idempotent while single threaded. */
+FIO_SFUNC void fio___io_queue_reset_in_child(fio_queue_s *q) {
+  fio_unlock(q->head.lock);
+  fio_unlock(q->tail.lock);
+  fio_unlock(q->lock);
+}
+
 FIO_SFUNC void fio___io_reset_in_child(void) {
   FIO___IO.lock = FIO___LOCK_INIT;
-  FIO___IO.queue.lock = FIO___LOCK_INIT;
+  fio___io_queue_reset_in_child(&FIO___IO.queue);
+  fio___io_queue_reset_in_child(&FIO___IO.urgent);
   FIO___IO.timer.lock = FIO___LOCK_INIT;
   FIO___IO.env.lock = (fio_thread_mutex_t)FIO_THREAD_MUTEX_INIT;
   FIO___IO_FLAG_UNSET(&FIO___IO, FIO___IO_FLAG_ASYNC);
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
-    a->queue.lock = FIO___LOCK_INIT;
+    fio___io_queue_reset_in_child(&a->queue);
     a->queue.consumers = FIO_LIST_INIT(a->queue.consumers);
     a->timers.lock = FIO___LOCK_INIT;
     a->q = &FIO___IO.queue;
@@ -112231,7 +114140,7 @@ FIO_SFUNC void fio___io_cleanup_at_exit(void *ignr_) {
   fio___io_after_fork(ignr_);
   fio_poll_destroy(&FIO___IO.poll);
   fio___io_last_tick_update(NULL, NULL);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_timer_destroy(&FIO___IO.timer);
   /* final teardown: every pending task runs (none is dropped). Callbacks may
    * push more tasks to any queue, so each step drains until all are empty. */
@@ -112251,6 +114160,8 @@ FIO_SFUNC void fio___io_cleanup_at_exit(void *ignr_) {
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, a) {
     fio_queue_destroy(&a->queue);
   }
+  fio_queue_destroy(&FIO___IO.urgent);
+  fio_queue_destroy(&FIO___IO.queue); /* re-used since `after_fork` above */
 }
 
 /* *****************************************************************************
@@ -112258,6 +114169,7 @@ Initializing IO Reactor State
 ***************************************************************************** */
 FIO_CONSTRUCTOR(fio___io) {
   fio_queue_init(&FIO___IO.queue);
+  fio_queue_init(&FIO___IO.urgent);
   FIO___IO.protocols = FIO_LIST_INIT(FIO___IO.protocols);
   fio___io_last_tick_update(NULL, NULL);
   FIO___IO.root_pid = FIO___IO.pid = fio_thread_getpid();
@@ -112303,12 +114215,28 @@ Copyright and License: see header file (000 copyright.h) or top of file
 The IO Reactor Cycle (the actual work)
 ***************************************************************************** */
 
-/* The first stop signal requests graceful shutdown; the second forces exit.
+/* The first stop signal requests graceful shutdown; a later one forces exit.
+ * Stop signals arriving within FIO___IO_SIGNAL_COLLAPSE_MS of the first are
+ * collapsed into it: on CTRL+C a worker receives the terminal's SIGINT and,
+ * moments later, the master's SIGTERM - one stop request, not an emergency.
  * Logging and shutdown run on the reactor thread, not in the handler. */
+#ifndef FIO___IO_SIGNAL_COLLAPSE_MS
+#define FIO___IO_SIGNAL_COLLAPSE_MS 100
+#endif
 static unsigned fio___io_signal_stopping;
+static int64_t fio___io_signal_stopping_at;
 static void fio___io_signal_stop(int sig, void *flg) {
-  if (fio_atomic_or(&fio___io_signal_stopping, 1U))
-    _exit(128 + sig);
+  int64_t now = fio_time_milli(); /* clock_gettime is async-signal-safe */
+  if (!fio_atomic_or(&fio___io_signal_stopping, 1U)) {
+    fio_atomic_store(&fio___io_signal_stopping_at, now);
+    return;
+  }
+  /* 0: the first handler hasn't stored its time yet (concurrent signals) */
+  int64_t first;
+  fio_atomic_load(first, &fio___io_signal_stopping_at);
+  if (!first || now - first < FIO___IO_SIGNAL_COLLAPSE_MS)
+    return;
+  _exit(128 + sig);
   (void)flg;
 }
 
@@ -112352,7 +114280,7 @@ FIO_SFUNC void fio___io_tick(int max_timeout) {
   static size_t performed_idle = 0;
   FIO___IO_ASSERT_IO_THREAD();
   int timeout = fio___io_queue_timers();
-  if (fio_queue_count(&FIO___IO.queue))
+  if (!fio___io_queue_is_empty())
     timeout = 0;
   if (timeout > max_timeout)
     timeout = max_timeout;
@@ -112373,10 +114301,8 @@ FIO_SFUNC void fio___io_run_async_as_sync(void *ignr_1, void *ignr_2) {
   (void)ignr_1, (void)ignr_2;
   unsigned repeat = 0;
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, pos) {
-    fio_queue_task_s t = fio_queue_pop(&pos->queue);
-    if (!t.fn)
+    if (fio_queue_perform(&pos->queue))
       continue;
-    t.fn(t.udata1, t.udata2);
     repeat = 1;
   }
   if (repeat)
@@ -112420,7 +114346,7 @@ FIO_SFUNC void fio___io_shutdown(void) {
                  fio___io_shutdown_task,
                  (void *)(intptr_t)shutdown_start,
                  NULL);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   /* in case of timeout, force close remaining connections. */
   connected = 0;
   FIO_LIST_EACH(fio_io_protocol_s,
@@ -112437,7 +114363,7 @@ FIO_SFUNC void fio___io_shutdown(void) {
                  connected);
   (void)connected; /* if no logger */
   /* perform remaining tasks. */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 }
 
 FIO_SFUNC FIO___TSAN_AVOID void fio___io_work_task(void *ignr_1, void *ignr_2) {
@@ -112460,7 +114386,7 @@ FIO_SFUNC void fio___io_work(int is_worker) {
   if (fio_io_is_master())
     fio_state_callback_force(FIO_CALL_PRE_START);
   /* Performing the queued tasks will spawn any workers waiting to be spawned */
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   if (is_worker) {
     fio_state_callback_force(FIO_CALL_ON_START);
   }
@@ -112471,7 +114397,7 @@ FIO_SFUNC void fio___io_work(int is_worker) {
 
   fio_queue_push(&FIO___IO.queue, fio___io_work_task, NULL, NULL);
   FIO___IO_FLAG_SET(&FIO___IO, FIO___IO_FLAG_CYCLING);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO___IO_FLAG_UNSET(&FIO___IO, FIO___IO_FLAG_CYCLING);
 
   fio___io_shutdown();
@@ -112489,9 +114415,9 @@ FIO_SFUNC void fio___io_work(int is_worker) {
   }
   FIO___LOCK_UNLOCK(FIO___IO.lock);
 
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_state_callback_force(FIO_CALL_ON_STOP);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO___IO.workers = 0;
 }
 
@@ -112566,10 +114492,7 @@ static void *fio___io_worker_sentinel(void *pid_data) {
                     FIO___IO.pid,
                     sentinal.pid);
     fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)1);
-    fio_queue_push_urgent(fio_io_queue(),
-                          fio___io_spawn_workers_task,
-                          NULL,
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
   }
 #else /* Non POSIX? no `fork`? no fio_thread_waitpid? */
   FIO_ASSERT(
@@ -112625,7 +114548,7 @@ is_worker_process:
       fio_io_close_now(io);
     }
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   /* TODO: keep? */
 
   FIO_LOG_INFO("(%d) worker starting up.", fio_io_pid());
@@ -112633,9 +114556,9 @@ is_worker_process:
   if (FIO___IO.stop)
     goto skip_work;
   fio_state_callback_force(FIO_CALL_IN_CHILD);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio_state_callback_force(FIO_CALL_AFTER_FORK);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   fio___io_work(1);
   FIO_LOG_INFO("(%d) worker exiting.", fio_io_pid());
   exit(0);
@@ -112663,7 +114586,7 @@ static void fio___io_spawn_workers_task(void *ignr_1, void *ignr_2) {
   FIO_LIST_EACH(fio_io_async_s, node, &FIO___IO.async, q) {
     fio___io_async_stop(q);
   }
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 
   /* perform forking procedure with the stop flag reset. */
   fio_atomic_and_fetch(&FIO___IO.stop, 1);
@@ -112701,10 +114624,7 @@ SFUNC void fio_io_add_workers(int workers) {
   if (!workers || !fio_io_is_master())
     return;
   fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)fio_io_workers(workers));
-  fio_queue_push_urgent(&FIO___IO.queue,
-                        fio___io_spawn_workers_task,
-                        NULL,
-                        NULL);
+  fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
 }
 
 /** Starts the IO reactor, using optional `workers` processes. Will BLOCK! */
@@ -112716,6 +114636,7 @@ SFUNC void fio_io_start(int workers) {
   fio_sock_maximize_limits(0);
 
   fio_atomic_and(&fio___io_signal_stopping, 0U);
+  fio_atomic_store(&fio___io_signal_stopping_at, (int64_t)0);
   FIO_ASSERT(!fio_signal_monitor(.sig = SIGINT,
                                  .callback = fio___io_signal_stop,
                                  .immediate = 1),
@@ -112751,7 +114672,7 @@ SFUNC void fio_io_start(int workers) {
     FIO_LOG_ERROR("couldn't stop monitoring SIGTERM");
   if (FIO___IO.restart_signal && fio_signal_forget(FIO___IO.restart_signal))
     FIO_LOG_ERROR("couldn't stop monitoring restart signal");
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
 }
 
 /** Returns the number or workers the IO reactor will actually run. */
@@ -112794,10 +114715,7 @@ FIO_SFUNC void fio___io_restart(void *workers_, void *ignr_) {
         workers);
     fio_atomic_add(&FIO___IO.to_spawn, (uint32_t)workers);
     /* schedule workers to spawn - won't run until we return from function. */
-    fio_queue_push_urgent(fio_io_queue(),
-                          fio___io_spawn_workers_task,
-                          NULL,
-                          NULL);
+    fio_queue_push(&FIO___IO.urgent, fio___io_spawn_workers_task, NULL, NULL);
   } else {
     FIO_LOG_INFO(
         "(%d) shutting down existing workers and switching to single mode.",
@@ -112896,7 +114814,7 @@ static void fio___io_listen_free(void *l_) {
                  fio_thread_getpid(),
                  (int)l->url_len,
                  l->url);
-  fio_queue_perform_all(&FIO___IO.queue);
+  fio___io_queue_perform_all();
   FIO_LEAK_COUNTER_ON_FREE(fio_io_listen);
   FIO_MEM_FREE_(l, sizeof(*l) + l->url_len + 1);
 }
@@ -115744,8 +117662,8 @@ static void fio___openssl_clear_root_key(void *key) {
  * - Better performance for TLS handshakes
  */
 static void fio___openssl_make_root_key(void) {
-  static fio_lock_i lock = FIO_LOCK_INIT;
-  fio_lock(&lock);
+  static fio_lock_line_s lock = {FIO_LOCK_INIT};
+  fio_lock(&lock.lock);
   if (!fio___openssl_pkey) {
     FIO_LOG_DEBUG2("generating ECDSA P-256 private key for TLS...");
 
@@ -115767,7 +117685,7 @@ static void fio___openssl_make_root_key(void) {
                            fio___openssl_pkey);
     FIO_LOG_DEBUG2("ECDSA P-256 private key generated successfully.");
   }
-  fio_unlock(&lock);
+  fio_unlock(&lock.lock);
 }
 
 /*
@@ -116642,8 +118560,8 @@ static BIO_METHOD *fio___openssl_wbio_method = NULL;
 /** Initialize custom BIO methods. Thread-safe via lock. Call from constructor.
  */
 FIO_SFUNC void fio___openssl_init_bio_methods(void) {
-  static fio_lock_i lock = FIO_LOCK_INIT;
-  fio_lock(&lock);
+  static fio_lock_line_s lock = {FIO_LOCK_INIT};
+  fio_lock(&lock.lock);
   if (!fio___openssl_rbio_method || !fio___openssl_wbio_method) {
     /* Build locally; publish both only once fully initialized. */
     BIO_METHOD *r =
@@ -116664,7 +118582,7 @@ FIO_SFUNC void fio___openssl_init_bio_methods(void) {
         BIO_meth_free(w);
     }
   }
-  fio_unlock(&lock);
+  fio_unlock(&lock.lock);
 }
 
 /** Cleanup callback to free BIO methods at exit. */
@@ -117418,8 +119336,9 @@ typedef struct {
   uint8_t public_key[65];
   size_t private_key_len;
   uint16_t signature_algo;
-  /* Extended private key buffer for RSA (the length-prefixed n, d, e, p, q,
-   * dP, dQ, qInv format of the TLS layer). */
+  /* Owned extended private key buffer: RSA (the length-prefixed n, d, e, p,
+   * q, dP, dQ, qInv format of the TLS layer) or ML-DSA-44 (the 2560 byte
+   * expanded secret key). Wiped before it's freed. */
   fio_ubuf_info_s private_key_ext;
   /* Output space reserved before each handshake step: enough for the
    * largest flight of any certificate chain below (fio_tls13_flight_size). */
@@ -117452,9 +119371,9 @@ typedef struct {
 
 FIO_LEAK_COUNTER_DEF(fio___tls13_context_s)
 /* every owned DER/PEM-decoded/key heap buffer (cert chain entries, trust
- * store entries, RSA key blobs, transient cert scratch) shares one counter:
- * a wrong `trust_der_owned` flag or an ownership-transfer bug shows up as a
- * double-free assert / leak report on this counter.
+ * store entries, RSA / ML-DSA key blobs, transient cert scratch) shares one
+ * counter: a wrong `trust_der_owned` flag or an ownership-transfer bug shows
+ * up as a double-free assert / leak report on this counter.
  * Note: the trust `bufs`/`lens` arrays themselves use a realloc-grow pattern
  * and are intentionally NOT counted (realloc is neither alloc nor free);
  * their entries are, which covers the dangerous double-free case. */
@@ -117540,8 +119459,8 @@ TLS 1.3 Server Credentials (SNI certificate selection)
     (src)->private_key_ext = (fio_ubuf_info_s){0};                             \
   } while (0)
 
-/** The private key view of a credential (a context or a cred): the RSA
- * buffer or the inline EC / Ed25519 key, in the TLS 1.3 key format. */
+/** The private key view of a credential (a context or a cred): the RSA /
+ * ML-DSA buffer or the inline EC / Ed25519 key, in the TLS 1.3 key format. */
 #define FIO___TLS13_CRED_KEY(c)                                                \
   ((c)->private_key_ext.buf                                                    \
        ? (c)->private_key_ext                                                  \
@@ -117631,12 +119550,12 @@ typedef struct {
 } fio___tls13_sys_trust_s;
 
 static fio___tls13_sys_trust_s fio___tls13_sys_trust;
-static fio_lock_i fio___tls13_sys_trust_lock = FIO_LOCK_INIT;
+static fio_lock_line_s fio___tls13_sys_trust_lock = {FIO_LOCK_INIT};
 
 /** AT_EXIT callback: free the global system trust store.
  * Registered once at startup via FIO_CONSTRUCTOR below. */
 FIO_SFUNC void fio___tls13_sys_trust_free(void *ignr_) {
-  fio_lock(&fio___tls13_sys_trust_lock);
+  fio_lock(&fio___tls13_sys_trust_lock.lock);
   for (size_t i = 0; i < fio___tls13_sys_trust.count; ++i) {
     FIO_LEAK_COUNTER_ON_FREE(fio___tls13_der_buf);
     FIO_MEM_FREE(fio___tls13_sys_trust.bufs[i], fio___tls13_sys_trust.lens[i]);
@@ -117648,7 +119567,7 @@ FIO_SFUNC void fio___tls13_sys_trust_free(void *ignr_) {
     FIO_MEM_FREE(fio___tls13_sys_trust.lens,
                  fio___tls13_sys_trust.count * sizeof(size_t));
   fio___tls13_sys_trust = (fio___tls13_sys_trust_s){0};
-  fio_unlock(&fio___tls13_sys_trust_lock);
+  fio_unlock(&fio___tls13_sys_trust_lock.lock);
   (void)ignr_;
 }
 
@@ -118121,6 +120040,17 @@ FIO_SFUNC int fio___tls13_key_matches_leaf(const fio___tls13_context_s *ctx,
     }
 #endif
     break;
+  case FIO_PEM_KEY_MLDSA44:
+#if defined(H___FIO_MLDSA___H)
+    /* `pk` is derived (and checked) by the PEM parser; see its limits */
+    if (leaf.key_algo == FIO_X509_KEY_MLDSA44 &&
+        leaf.pubkey.mldsa44.key.len == FIO_MLDSA44_PUBLICKEYBYTES &&
+        fio_ct_is_eq(k->mldsa44.pk,
+                     leaf.pubkey.mldsa44.key.buf,
+                     FIO_MLDSA44_PUBLICKEYBYTES))
+      r = 0;
+#endif
+    break;
   case FIO_PEM_KEY_RSA:
     if (leaf.key_algo == FIO_X509_KEY_RSA &&
         fio___tls13_be_uint_eq(k->rsa.n,
@@ -118272,6 +120202,28 @@ FIO_SFUNC int fio___tls13_each_cert(struct fio_io_tls_each_s *e,
       ctx->signature_algo = FIO_TLS13_SIGNATURE_ED25519;
       FIO_LOG_DEBUG2("TLS 1.3: loaded Ed25519 private key from PEM");
       break;
+
+#if defined(H___FIO_MLDSA___H)
+    case FIO_PEM_KEY_MLDSA44: {
+      /* The expanded secret key (FIPS 204 skEncode) in an owned buffer */
+      uint8_t *sk =
+          (uint8_t *)FIO_MEM_REALLOC(NULL, 0, FIO_MLDSA44_SECRETKEYBYTES, 0);
+      if (!sk) {
+        FIO_LOG_ERROR("TLS 1.3: failed to allocate ML-DSA private key buffer");
+        fio_pem_private_key_clear(&pkey);
+        fio___tls13_context_cert_chain_free(ctx);
+        goto pem_failed;
+      }
+      FIO_LEAK_COUNTER_ON_ALLOC(fio___tls13_der_buf);
+      FIO_MEMCPY(sk, pkey.mldsa44.sk, FIO_MLDSA44_SECRETKEYBYTES);
+      ctx->private_key_ext.buf = sk;
+      ctx->private_key_ext.len = FIO_MLDSA44_SECRETKEYBYTES;
+      ctx->private_key_len = 0;
+      ctx->signature_algo = FIO_TLS13_SIGNATURE_MLDSA44;
+      FIO_LOG_DEBUG2("TLS 1.3: loaded ML-DSA-44 private key from PEM");
+      break;
+    }
+#endif
 
     case FIO_PEM_KEY_RSA: {
 #if defined(H___FIO_RSA___H)
@@ -118574,10 +120526,10 @@ FIO_SFUNC int fio___tls13_load_pem_bundle(fio___tls13_context_s *ctx,
  * Thread safety: protected by fio___tls13_sys_trust_lock.
  * Returns the number of CA certs loaded (>= 1) on success, 0 if not found. */
 FIO_SFUNC int fio___tls13_get_system_trust(void) {
-  fio_lock(&fio___tls13_sys_trust_lock);
+  fio_lock(&fio___tls13_sys_trust_lock.lock);
   if (fio___tls13_sys_trust.loaded) {
     int n = (int)fio___tls13_sys_trust.count;
-    fio_unlock(&fio___tls13_sys_trust_lock);
+    fio_unlock(&fio___tls13_sys_trust_lock.lock);
     return n;
   }
 
@@ -118588,7 +120540,7 @@ FIO_SFUNC int fio___tls13_get_system_trust(void) {
   HCERTSTORE hStore = CertOpenSystemStoreA(0, "ROOT");
   if (!hStore) {
     FIO_LOG_ERROR("TLS 1.3: failed to open Windows ROOT certificate store");
-    fio_unlock(&fio___tls13_sys_trust_lock);
+    fio_unlock(&fio___tls13_sys_trust_lock.lock);
     return 0;
   }
   PCCERT_CONTEXT pCert = NULL;
@@ -118659,7 +120611,7 @@ FIO_SFUNC int fio___tls13_get_system_trust(void) {
     /* Cleanup is registered once at startup via FIO_CONSTRUCTOR — not here. */
   }
 
-  fio_unlock(&fio___tls13_sys_trust_lock);
+  fio_unlock(&fio___tls13_sys_trust_lock.lock);
   return loaded;
 }
 
@@ -133496,7 +135448,8 @@ FIO_SFUNC void fio___http1_on_attach_client(fio_io_s *io) {
 HTTP/1 Controller
 ***************************************************************************** */
 FIO_SFUNC int fio___http_controller_get_fd(fio_http_s *h) {
-  return fio_io_fd(fio_http_io(h));
+  fio_io_s *io = fio_http_io(h);
+  return io ? (int)fio_io_fd(io) : (int)FIO_SOCKET_INVALID;
 }
 
 /* Returns true for HTTP/1.0 handles (anything else is HTTP/1.1). */
@@ -136431,6 +138384,9 @@ Recursive inclusion / cleanup
 #ifdef FIO_STR
 #include "011 string core.h"
 #endif
+#ifdef FIO_QUEUE
+#include "011 queue.h"
+#endif
 
 #ifdef FIO_DATA
 #include "012 data.h"
@@ -136454,9 +138410,6 @@ Recursive inclusion / cleanup
 
 #ifdef FIO_STREAM
 #include "102 stream.h"
-#endif
-#ifdef FIO_QUEUE
-#include "102 queue.h"
 #endif
 
 #ifdef FIO_MD2HTML
@@ -136515,6 +138468,10 @@ Recursive inclusion / cleanup
 
 #ifdef FIO_MLKEM
 #include "156 mlkem.h"
+#endif
+
+#ifdef FIO_MLDSA
+#include "156 mldsa.h"
 #endif
 
 #ifdef FIO_X509

@@ -2093,10 +2093,17 @@ FIO_SFUNC void test_tls13_peer_info_next(void) {
              "second cert generation failed");
 
   /* Fabricate a minimal server-side connection holding a 2-certificate
-   * client certificate chain (leaf first) */
-  fio___tls13_connection_s *conn = (fio___tls13_connection_s *)
-      FIO_MEM_REALLOC(NULL, 0, sizeof(*conn) + FIO___TLS13_BUF_TOTAL, 0);
+   * client certificate chain (leaf first). The type is over-aligned, so it is
+   * allocated like fio___tls13_connection_new does. */
+  fio___tls13_connection_s *conn = NULL;
+  FIO_MEM_REALLOC_ALIGNED(conn,
+                          0,
+                          sizeof(*conn) + FIO___TLS13_BUF_TOTAL,
+                          0,
+                          FIO_ALIGNOF(fio___tls13_connection_s));
   FIO_ASSERT(conn != NULL, "connection allocation failed");
+  FIO_ASSERT(!((uintptr_t)conn & (FIO_ALIGNOF(fio___tls13_connection_s) - 1)),
+             "fabricated connection must meet the type's alignment");
   FIO_MEMSET(conn, 0, sizeof(*conn) + FIO___TLS13_BUF_TOTAL);
   conn->is_client = 0;
   conn->handshake_complete = 1;
@@ -2200,7 +2207,7 @@ FIO_SFUNC void test_tls13_peer_info_next(void) {
   FIO_ASSERT(info.chain_index == 0,
              "client-side leaf should have chain_index 0");
 
-  FIO_MEM_FREE(conn, sizeof(*conn) + FIO___TLS13_BUF_TOTAL);
+  FIO_MEM_FREE_ALIGNED(conn, sizeof(*conn) + FIO___TLS13_BUF_TOTAL);
   tls13_test_free(cert, cert_len);
   tls13_test_free(cert2, cert2_len);
   fio_x509_keypair_clear(&kp);
@@ -3036,11 +3043,16 @@ FIO_SFUNC void test_tls13_sig_select(void) {
   /* peer lists: 20 unknown schemes before known ones (CertificateRequest) */
   uint16_t lst[24];
   for (size_t i = 0; i < 20; ++i)
-    lst[i] = (uint16_t)(0x0900 + i); /* e.g., ML-DSA style code points */
+    lst[i] = (uint16_t)(0x0910 + i); /* e.g., SLH-DSA style code points */
   lst[20] = ec384;
   lst[21] = 0x0201; /* rsa_pkcs1_sha1: not known */
   lst[22] = pss256;
-  lst[23] = 0x0904;
+  lst[23] = 0x0904; /* mldsa44: known with FIO_MLDSA */
+#if defined(H___FIO_MLDSA___H)
+  const size_t known = 3;
+#else
+  const size_t known = 2;
+#endif
   {
     uint8_t ctx[1] = {7}, msg[256];
     int n = fio_tls13_build_certificate_request(msg,
@@ -3053,8 +3065,9 @@ FIO_SFUNC void test_tls13_sig_select(void) {
                                                              msg + 4,
                                                              (size_t)n - 4),
                "CertificateRequest with a long list should parse");
-    FIO_ASSERT(cr.algo_count == 2 && cr.algos[0] == ec384 &&
-                   cr.algos[1] == pss256,
+    FIO_ASSERT(cr.algo_count == known && cr.algos[0] == ec384 &&
+                   cr.algos[1] == pss256 &&
+                   (known == 2 || cr.algos[2] == 0x0904),
                "CertificateRequest should keep the known schemes (%zu)",
                cr.algo_count);
   }
@@ -3073,8 +3086,9 @@ FIO_SFUNC void test_tls13_sig_select(void) {
     static fio___tls13_client_hello_s parsed;
     FIO_ASSERT(!fio___tls13_parse_client_hello(&parsed, ch2 + 4, n2 - 4),
                "rewritten ClientHello should parse");
-    FIO_ASSERT(parsed.algo_count == 2 && parsed.algos[0] == ec384 &&
-                   parsed.algos[1] == pss256,
+    FIO_ASSERT(parsed.algo_count == known && parsed.algos[0] == ec384 &&
+                   parsed.algos[1] == pss256 &&
+                   (known == 2 || parsed.algos[2] == 0x0904),
                "ClientHello should keep the known schemes (%zu)",
                parsed.algo_count);
   }
@@ -3575,9 +3589,13 @@ FIO_SFUNC void test_tls13_big_chain(void) {
   { /* fio_tls13_flight_size charges one more record at the 16 KiB
      * plaintext boundary (a certificate's exact length decides it) */
     static uint8_t blob[16384];
-    fio_ubuf_info_s one = FIO_UBUF_INFO2(blob, 14000);
+    /* scan 2000 lengths around the boundary (it moves with the largest
+     * CertificateVerify signature, FIO___TLS13_FLIGHT_EXTRA) */
+    const size_t lo = FIO_TLS13_MAX_PLAINTEXT_LEN -
+                      fio___tls13_flight_plain_cap(NULL, 0) - (3 + 2) - 1000;
+    fio_ubuf_info_s one = FIO_UBUF_INFO2(blob, lo);
     size_t prev = fio_tls13_flight_size(&one, 1), jumps = 0, steps = 0;
-    for (one.len = 14001; one.len <= 16000; ++one.len) {
+    for (one.len = lo + 1; one.len <= lo + 2000; ++one.len) {
       size_t cap_now = fio_tls13_flight_size(&one, 1);
       size_t d = cap_now - prev;
       FIO_ASSERT(d == 1 || d == FIO_TLS13_RECORD_HEADER_LEN + 1 +

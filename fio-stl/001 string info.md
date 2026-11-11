@@ -145,12 +145,7 @@ Convert an `fio_str_info_s` to an `fio_buf_info_s`, dropping the capacity.
 Creates a stack-allocated `fio_str_info_s` named `name` with `capacity` writable bytes. The macro allocates `capacity + 1` bytes so a trailing NUL guard is always present, and initializes `name.buf` and `name.capa`.
 
 ```c
-#define FIO_STR_INFO_TMP_VAR(name, capacity) \
-  char fio___stack_mem___##name[(capacity) + 1]; \
-  fio___stack_mem___##name[0] = 0; /* guard */ \
-  fio_str_info_s name = (fio_str_info_s) { \
-    .buf = fio___stack_mem___##name, .capa = (capacity) \
-  }
+#define FIO_STR_INFO_TMP_VAR(name, capacity) /* ... */
 ```
 
 Use this when a function needs a writable working buffer that normally fits on the stack but may be reallocated by downstream helpers. `capacity` should be a compile-time constant: a runtime value creates an unchecked variable-length array, so never derive it from untrusted input.
@@ -160,8 +155,7 @@ Use this when a function needs a writable working buffer that normally fits on t
 Returns a true value if the temporary variable `name` no longer points to its original stack buffer, which indicates that a helper reallocated the memory onto the heap.
 
 ```c
-#define FIO_STR_INFO_TMP_IS_REALLOCATED(name) \
-  (fio___stack_mem___##name != name.buf)
+#define FIO_STR_INFO_TMP_IS_REALLOCATED(name) /* ... */
 ```
 
 If this returns true, the buffer must eventually be freed by whatever allocator the helper used (usually the facil.io allocator or the override set via `FIO_MEM_REALLOC`).

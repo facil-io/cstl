@@ -39,6 +39,9 @@ Most defaults are guarded with `#ifndef`; define them before including the heade
 - **`FIO_MEM_PAGE_SIZE_LOG`** — Log₂ of the OS memory page size. The memory allocator uses this to round allocations and map memory efficiently.
   Default: `12` (4096-byte pages).
   Change it if you are targeting a system with a different page size.
+- **`FIO_CACHE_LINE_SIZE`** — Bytes per CPU cache line (most likely). Used to size and align `fio_lock_line_s` and to separate data that different threads write.
+  Default: `__GCC_DESTRUCTIVE_SIZE` when the compiler provides it, otherwise `128` on 64-bit ARM (`__aarch64__`, `_M_ARM64`) and `__powerpc64__`, otherwise `64`.
+  Override it when targeting a CPU with a different line size. It must be a power of 2 and a multiple of `sizeof(size_t)`.
 - **`FIO_STATIC_ALLOC_SAFE_CONCURRENCY_MAX`** — Default slot count for selected internal `FIO_STATIC_ALLOC_DEF` invocations (default: `256`). The macro does not use this setting implicitly; pass it explicitly as the fourth argument where appropriate.
 
 ### Concurrency

@@ -7,3 +7,6 @@ ai*
 .cl*
 *.js
 fio-stl/docs-old/
+
+# Local IO2 development ledgers
+/experimental/io2/notes/AI-*

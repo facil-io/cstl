@@ -105,7 +105,7 @@ static void sr_free_aligned(void *p) {
 Helpers
 ***************************************************************************** */
 
-static void sr_drain(void) { fio_queue_perform_all(fio_io_queue()); }
+static void sr_drain(void) { fio___io_queue_perform_all(); }
 
 /** Reply recorder (one per command). */
 typedef struct {

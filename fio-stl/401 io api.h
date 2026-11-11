@@ -383,7 +383,7 @@ IFUNC void *fio_io_tls_set(fio_io_s *io, void *tls);
 /** Returns the `tls` pointer associated with the IO. */
 IFUNC void *fio_io_tls(fio_io_s *io);
 
-/** Returns the socket file descriptor (fd) associated with the IO. */
+/** Returns the IO's socket fd, or FIO_SOCKET_INVALID if IO is NULL. */
 IFUNC fio_socket_i fio_io_fd(fio_io_s *io);
 
 /**

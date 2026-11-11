@@ -10,3 +10,8 @@ sees the declarations.
 #define FIO_EXTERN
 #define FIO_EXTERN_COMPLETE
 #include "fio-stl/include.h"
+#include "mem-sys.h"
+
+void *test_mem_sys_from_impl(size_t bytes) {
+  return fio_mem_sys_alloc(bytes, 0);
+}
