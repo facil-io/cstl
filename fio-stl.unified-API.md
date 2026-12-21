@@ -4,7 +4,7 @@ Generated automatically from code documentation comments in `./fio-stl/*.h`. Do 
 
 The [`fio-stl.md`](fio-stl) contains logic and explanations, here are listed all the public symbols detected (correctly or incorrectly), allowing for a quick reference (using your browser's / editor's search capabilities).
 
-Total symbols: 3278.
+Total symbols: 3281.
 
 ## Contents
 
@@ -54,8 +54,8 @@ Total symbols: 3278.
 - [`./fio-stl/152 sha3.h`](#fio-stl-152-sha3-h) — 17
 - [`./fio-stl/153 aes.h`](#fio-stl-153-aes-h) — 4
 - [`./fio-stl/154 ed25519.h`](#fio-stl-154-ed25519-h) — 13
-- [`./fio-stl/154 p256.h`](#fio-stl-154-p256-h) — 6
-- [`./fio-stl/154 p384.h`](#fio-stl-154-p384-h) — 5
+- [`./fio-stl/154 p256.h`](#fio-stl-154-p256-h) — 7
+- [`./fio-stl/154 p384.h`](#fio-stl-154-p384-h) — 7
 - [`./fio-stl/155 der.h`](#fio-stl-155-der-h) — 20
 - [`./fio-stl/155 rsa.h`](#fio-stl-155-rsa-h) — 9
 - [`./fio-stl/156 mldsa.h`](#fio-stl-156-mldsa-h) — 11
@@ -28761,7 +28761,7 @@ _Symbol type:_ `function`
 
 ## <a id="fio-stl-154-p256-h"></a> `./fio-stl/154 p256.h`
 
-6 public symbols.
+7 public symbols.
 
 ### Functions
 
@@ -28802,6 +28802,29 @@ Signs a message hash using ECDSA P-256.
 
 **Returns:**
 - 0 on success, -1 on failure
+
+_Symbol type:_ `function`
+
+#### `fio_ecdsa_p256_sign_raw`
+
+```c
+int fio_ecdsa_p256_sign_raw(uint8_t r[32], uint8_t s[32], const uint8_t msg_hash[32], const uint8_t secret_key[32])
+```
+
+Signs a message hash using ECDSA P-256 with raw r,s outputs.
+
+Uses the same randomized signing implementation as fio_ecdsa_p256_sign.
+All buffers are caller-owned; no allocation is performed. Independent calls
+may run concurrently when output buffers are not shared.
+
+**Parameters:**
+- `r` - Output: 32-byte r component, big-endian (including leading zeros)
+- `s` - Output: 32-byte s component, big-endian (including leading zeros); must not overlap r
+- `msg_hash` - SHA-256 hash of the message (32 bytes; not hashed internally)
+- `secret_key` - 32-byte secret key (big-endian scalar in [1, n-1])
+
+**Returns:**
+- 0 on success, -1 on NULL arguments, an invalid secret scalar, or signing failure. Outputs are unchanged on failure. A retry uses a fresh random nonce and need not produce the same signature.
 
 _Symbol type:_ `function`
 
@@ -28884,7 +28907,7 @@ _Symbol type:_ `function`
 
 ## <a id="fio-stl-154-p384-h"></a> `./fio-stl/154 p384.h`
 
-5 public symbols.
+7 public symbols.
 
 ### Functions
 
@@ -28948,6 +28971,29 @@ Signs a message hash using ECDSA P-384 (random nonce).
 
 _Symbol type:_ `function`
 
+#### `fio_ecdsa_p384_sign_raw`
+
+```c
+int fio_ecdsa_p384_sign_raw(uint8_t r[48], uint8_t s[48], const uint8_t msg_hash[48], const uint8_t secret_key[48])
+```
+
+Signs a message hash using ECDSA P-384 (random nonce), returning raw r and s.
+
+All buffers are caller-owned and must not overlap. No allocation or shared
+mutable state; independent calls are thread-safe. Uses the same nonce source
+and at most 100 attempts as DER signing.
+
+**Parameters:**
+- `r` - Output: 48-byte r component (big-endian)
+- `s` - Output: 48-byte s component (big-endian)
+- `msg_hash` - SHA-384 hash of the message (48 bytes)
+- `secret_key` - 48-byte secret key (scalar, big-endian), in [1, n-1]
+
+**Returns:**
+- 0 on success, -1 on NULL arguments, an out-of-range secret key or signing failure; outputs are unchanged on failure. Retrying is safe.
+
+_Symbol type:_ `function`
+
 #### `fio_p384_public_key`
 
 ```c
@@ -28984,6 +29030,29 @@ until one is in [1, n-1], at most 100 draws.
 
 **Returns:**
 - 0 on success, -1 on NULL arguments or after 100 out-of-range draws (a broken random source); `secret_key` is then zeroed.
+
+_Symbol type:_ `function`
+
+#### `fio_p384_shared_secret`
+
+```c
+int fio_p384_shared_secret(uint8_t shared_secret[48], const uint8_t secret_key[48], const uint8_t *their_public_key, size_t their_public_key_len)
+```
+
+Computes the P-384 ECDH shared secret using the constant-time scalar ladder.
+
+Buffers are caller-owned and must not overlap. No allocation, randomness or
+shared mutable state; independent calls are thread-safe. The raw output must
+be passed through a suitable KDF before use as a symmetric key.
+
+**Parameters:**
+- `shared_secret` - Output: 48-byte x-coordinate (big-endian)
+- `secret_key` - 48-byte secret scalar (big-endian), in [1, n-1]
+- `their_public_key` - SEC 1 peer key: uncompressed (97 bytes) or compressed (49 bytes), canonical and on-curve
+- `their_public_key_len` - Length of their_public_key (97 or 49)
+
+**Returns:**
+- 0 on success, -1 on NULL arguments, invalid keys, infinity or an all-zero result. Output is unchanged for NULL arguments and zeroed on other failures. Retrying with valid inputs is safe.
 
 _Symbol type:_ `function`
 

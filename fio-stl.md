@@ -13269,7 +13269,8 @@ P-256 is the NIST `secp256r1` curve used by TLS and certificate tooling. This mo
 
 | Use | Function | Notes |
 | --- | --- | --- |
-| Sign | `fio_ecdsa_p256_sign` | Creates a DER-encoded ECDSA signature from a 32-byte SHA-256 hash. |
+| Sign DER | `fio_ecdsa_p256_sign` | Creates a DER-encoded ECDSA signature from a 32-byte SHA-256 hash. |
+| Sign raw | `fio_ecdsa_p256_sign_raw` | Writes separate fixed-width, 32-byte big-endian `r` and `s` components. |
 | Verify DER signature | `fio_ecdsa_p256_verify` | Accepts `SEQUENCE { r INTEGER, s INTEGER }` and a 65-byte uncompressed or 33-byte compressed public key. |
 | Verify raw signature | `fio_ecdsa_p256_verify_raw` | Accepts raw 32-byte `r`, `s`, `x`, and `y` values. |
 | Key pair | `fio_p256_keypair` | Produces a 32-byte secret key and a 65-byte uncompressed public key. |
@@ -13302,6 +13303,37 @@ Signs a 32-byte SHA-256 message hash. The function writes a DER-encoded signatur
 - Returns `0` on success, `-1` on invalid input or signing failure.
 
 It signs the hash you give it; it does not hash the original message. No sneaky kitchen work here.
+
+### `fio_ecdsa_p256_sign_raw`
+
+```c
+SFUNC int fio_ecdsa_p256_sign_raw(uint8_t r[32],
+                                  uint8_t s[32],
+                                  const uint8_t msg_hash[32],
+                                  const uint8_t secret_key[32]);
+```
+
+Signs a 32-byte SHA-256 message hash and writes separate raw signature components. It uses the same randomized signing implementation as `fio_ecdsa_p256_sign`, without DER encoding.
+
+- `r` and `s` are caller-owned output buffers of exactly 32 bytes each. They must not overlap. Both components are big-endian and retain leading zero bytes.
+- `msg_hash` points to exactly 32 readable bytes. The function does not hash the original message or modify the hash.
+- `secret_key` points to a 32-byte big-endian scalar in `1..n-1`; the function does not modify it.
+- All four arguments must be non-NULL. Input buffers are borrowed only for the call; no allocation is performed.
+- Returns `0` on success, `-1` on NULL arguments, an invalid secret scalar, or signing failure. Both outputs remain unchanged on failure.
+- Nonce generation and retries follow the DER signer. Retrying a call can produce a different signature, even for identical inputs.
+- Independent calls may run concurrently when their output buffers are not shared. The function obtains random bytes internally and is not async-signal-safe.
+
+The outputs can be passed directly to `fio_ecdsa_p256_verify_raw`:
+
+```c
+/* illustrative: given valid secret_key[32], public_key[65], msg_hash[32]. */
+uint8_t r[32], s[32];
+if (fio_ecdsa_p256_sign_raw(r, s, msg_hash, secret_key))
+  return 1;
+if (fio_ecdsa_p256_verify_raw(r, s, msg_hash,
+                            public_key + 1, public_key + 33))
+  return 1;
+```
 
 ### `fio_ecdsa_p256_verify`
 
@@ -13417,7 +13449,7 @@ int main(void) {
 #include "fio-stl.h"
 ```
 
-P-384 is the NIST `secp384r1` curve. This module covers ECDSA P-384 over SHA-384 message hashes: verification (TLS 1.3 certificate chains and CA roots that use P-384) and signing (TLS 1.3 servers and clients with a P-384 certificate key).
+P-384 is the NIST `secp384r1` curve. This module provides ECDSA P-384 signing and verification over SHA-384 message hashes, key generation, and ECDH shared-secret derivation.
 
 **Security note:** this implementation has not been independently audited. Use it when the zero-dependency STL path matters; prefer a tested crypto library for long-lived keys, compliance, or high-value trust decisions.
 
@@ -13426,6 +13458,8 @@ P-384 is the NIST `secp384r1` curve. This module covers ECDSA P-384 over SHA-384
 | Use | Function | Notes |
 | --- | --- | --- |
 | Sign | `fio_ecdsa_p384_sign` | Creates a DER-encoded ECDSA signature from a 48-byte SHA-384 hash. |
+| Sign raw | `fio_ecdsa_p384_sign_raw` | Returns separate fixed-width 48-byte big-endian `r` and `s` buffers. |
+| ECDH | `fio_p384_shared_secret` | Returns the 48-byte shared x-coordinate; accepts compressed and uncompressed peers. |
 | Verify DER signature | `fio_ecdsa_p384_verify` | Accepts `SEQUENCE { r INTEGER, s INTEGER }` and a 97-byte uncompressed or 49-byte compressed public key. |
 | Verify raw signature | `fio_ecdsa_p384_verify_raw` | Accepts raw 48-byte `r`, `s`, `x`, and `y` values. |
 | Key pair | `fio_p384_keypair` | Produces a 48-byte secret key and a 97-byte uncompressed public key. |
@@ -13459,6 +13493,24 @@ Signs a 48-byte SHA-384 message hash. The function writes a DER-encoded signatur
 
 It signs the hash you give it; it does not hash the original message.
 
+### `fio_ecdsa_p384_sign_raw`
+
+```c
+SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
+                                 uint8_t s[48],
+                                 const uint8_t msg_hash[48],
+                                 const uint8_t secret_key[48]);
+```
+
+Signs the supplied SHA-384 hash using the same signing implementation as `fio_ecdsa_p384_sign`, without DER encoding.
+
+- `r` and `s` receive separate fixed-width 48-byte big-endian signature components, including leading zero bytes where needed. Pass them directly to `fio_ecdsa_p384_verify_raw`.
+- `msg_hash` points to exactly 48 readable bytes; the function does not hash the message.
+- `secret_key` points to a 48-byte big-endian scalar in `[1, n-1]`.
+- All buffers belong to the caller and must not overlap. No pointer may be NULL.
+- Uses a random nonce (`fio_rand_bytes_secure`, falling back to `fio_rand_bytes`) with at most 100 attempts. Random-source calls may block. No heap allocation or shared mutable signing state; independent calls are thread-safe.
+- Returns `0` on success, `-1` for NULL arguments, an invalid scalar, or exhausted signing attempts. Both outputs remain unchanged on failure; retrying is safe.
+
 ## Key API
 
 ### `fio_p384_keypair`
@@ -13486,6 +13538,26 @@ Derives the public key `Q = d * G` for an existing secret key (e.g., one loaded 
 - `secret_key` is a 48-byte big-endian scalar in `[1, n-1]`.
 - `public_key` receives `0x04 || x || y` (97 bytes).
 - Returns `0` on success, `-1` on NULL arguments or an out-of-range scalar; `public_key` (when not NULL) is zeroed on failure.
+
+### `fio_p384_shared_secret`
+
+```c
+SFUNC int fio_p384_shared_secret(uint8_t shared_secret[48],
+                                 const uint8_t secret_key[48],
+                                 const uint8_t *their_public_key,
+                                 size_t their_public_key_len);
+```
+
+Computes ECDH using the constant-time scalar multiplication ladder and returns the fixed-width big-endian x-coordinate of `secret_key * their_public_key`.
+
+- `shared_secret` points to a writable 48-byte caller-owned buffer.
+- `secret_key` points to a readable 48-byte big-endian scalar in `[1, n-1]`.
+- `their_public_key` points to a readable SEC 1 key: 97-byte uncompressed (`0x04 || x || y`) or 49-byte compressed (`0x02/0x03 || x`). `their_public_key_len` must match that encoding.
+- Coordinates must be canonical (`< p`) and on the curve. Unsupported prefixes, infinity encodings, malformed lengths, and compressed x-coordinates without a curve point are rejected.
+- No pointer may be NULL; buffers must not overlap. The function retains no pointers, allocates no heap memory, uses no randomness, and performs no blocking I/O. Independent calls are thread-safe.
+- Returns `0` on success, `-1` for invalid arguments or keys, a result at infinity, or an all-zero result. As with P-256 ECDH, NULL arguments leave the output unchanged; other failures zero all 48 output bytes. Retrying with valid inputs is safe. Secret scalar and intermediate result storage are wiped before return.
+
+**Note**: this is raw ECDH output, not a symmetric key. Apply a protocol-appropriate KDF and authenticate the peer key before using the resulting key material.
 
 ## Verification API
 
@@ -13548,6 +13620,40 @@ int sign_and_verify(const void *msg, size_t len) {
     r = fio_ecdsa_p384_verify(sig, sig_len, hash.u8, public_key, 97);
   fio_secure_zero(secret_key, sizeof(secret_key));
   return r;
+}
+```
+
+Raw signing and verification with an existing key (the caller retains and clears the secret key):
+
+```c
+#define FIO_P384
+#include "fio-stl.h"
+
+int sign_and_verify_raw(const uint8_t hash[48],
+                        const uint8_t secret_key[48],
+                        const uint8_t public_key[97]) {
+  uint8_t r[48], s[48];
+  if (fio_ecdsa_p384_sign_raw(r, s, hash, secret_key))
+    return -1;
+  return fio_ecdsa_p384_verify_raw(r, s, hash, public_key + 1, public_key + 49);
+}
+```
+
+Deriving raw ECDH material from an authenticated peer key:
+
+```c
+#define FIO_P384
+#include "fio-stl.h"
+
+int derive_shared(const uint8_t secret_key[48],
+                   const uint8_t *peer_key,
+                   size_t peer_key_len) {
+  uint8_t shared[48];
+  if (fio_p384_shared_secret(shared, secret_key, peer_key, peer_key_len))
+    return -1;
+  /* Pass shared through the protocol's KDF here before using it. */
+  fio_secure_zero(shared, sizeof(shared));
+  return 0;
 }
 ```
 

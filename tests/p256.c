@@ -873,6 +873,96 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p256_sign_verify_roundtrip)(void) {
              "P-256 should reject corrupted generated signature");
 }
 
+/* Raw signatures share signing with DER, but retain fixed-width components. */
+FIO_SFUNC void FIO_NAME_TEST(stl, p256_sign_raw)(void) {
+  uint8_t sk[32] = {0}, pk[65];
+  sk[31] = 1;
+  FIO_ASSERT(!fio_p256_public_key(pk, sk),
+             "P-256 raw signing public key derivation failed");
+
+  /* Guards ensure exactly 32 bytes are written, including for extreme hashes. */
+  for (size_t round = 0; round < 3; ++round) {
+    uint8_t r[34], s[34], hash[32], der[72], parsed_r[32], parsed_s[32];
+    uint8_t original_hash[32], original_sk[32];
+    size_t der_len = 0;
+    FIO_MEMSET(r, 0xA5, sizeof(r));
+    FIO_MEMSET(s, 0x5A, sizeof(s));
+    FIO_MEMSET(hash, (round == 0 ? 0 : (round == 1 ? 0xFF : 0x42)), 32);
+    FIO_MEMCPY(original_hash, hash, 32);
+    FIO_MEMCPY(original_sk, sk, 32);
+    FIO_ASSERT(!fio_ecdsa_p256_sign_raw(r + 1, s + 1, hash, sk),
+               "P-256 raw signing should succeed");
+    FIO_ASSERT(r[0] == 0xA5 && r[33] == 0xA5 && s[0] == 0x5A &&
+                   s[33] == 0x5A,
+               "P-256 raw signing must write exactly 32 bytes per output");
+    FIO_ASSERT(!FIO_MEMCMP(hash, original_hash, 32) &&
+                   !FIO_MEMCMP(sk, original_sk, 32),
+               "P-256 raw signing must not modify inputs");
+    FIO_ASSERT(!fio_ecdsa_p256_verify_raw(r + 1, s + 1, hash, pk + 1, pk + 33),
+               "P-256 raw signature should verify");
+
+    /* Encoding does not change the signature components. */
+    size_t r_len = fio___p256_encode_der_integer(der + 2, r + 1);
+    size_t s_len = fio___p256_encode_der_integer(der + 2 + r_len, s + 1);
+    der[0] = 0x30;
+    der[1] = (uint8_t)(r_len + s_len);
+    FIO_ASSERT(!fio_ecdsa_p256_verify(der, 2 + r_len + s_len, hash, pk, 65),
+               "P-256 raw signature encoded as DER should verify");
+    FIO_ASSERT(!fio___p256_parse_der_signature(parsed_r, parsed_s, der,
+                                                2 + r_len + s_len) &&
+                   !FIO_MEMCMP(parsed_r, r + 1, 32) &&
+                   !FIO_MEMCMP(parsed_s, s + 1, 32),
+               "P-256 raw signature components should roundtrip DER");
+    hash[0] ^= 1;
+    FIO_ASSERT(fio_ecdsa_p256_verify_raw(r + 1, s + 1, hash, pk + 1, pk + 33),
+               "P-256 raw signature must reject a modified hash");
+    hash[0] ^= 1;
+    FIO_ASSERT(!fio_ecdsa_p256_sign(der, &der_len, sizeof(der), hash, sk) &&
+                   !fio___p256_parse_der_signature(parsed_r, parsed_s, der,
+                                                     der_len) &&
+                   !fio_ecdsa_p256_verify_raw(parsed_r, parsed_s, hash, pk + 1,
+                                               pk + 33),
+               "P-256 DER signing must retain raw-compatible components");
+  }
+
+  /* NULLs and invalid scalars fail without modifying either output. */
+  uint8_t r[32], s[32], hash[32] = {0}, invalid[3][32] = {{0}};
+  uint8_t expect_r[32], expect_s[32], der[72], expect_der[72];
+  size_t der_len = 123;
+  FIO_MEMSET(r, 0xA5, sizeof(r));
+  FIO_MEMSET(s, 0x5A, sizeof(s));
+  FIO_MEMCPY(expect_r, r, sizeof(r));
+  FIO_MEMCPY(expect_s, s, sizeof(s));
+  FIO_MEMSET(der, 0xCC, sizeof(der));
+  FIO_MEMCPY(expect_der, der, sizeof(der));
+  FIO_ASSERT(fio_ecdsa_p256_sign_raw(NULL, s, hash, sk) == -1 &&
+                 fio_ecdsa_p256_sign_raw(r, NULL, hash, sk) == -1 &&
+                 fio_ecdsa_p256_sign_raw(r, s, NULL, sk) == -1 &&
+                 fio_ecdsa_p256_sign_raw(r, s, hash, NULL) == -1,
+             "P-256 raw signing must reject each NULL argument");
+  for (size_t i = 0; i < 4; ++i)
+    fio_u2buf64_be(invalid[1] + 8 * i, FIO___P256_N[3 - i]);
+  FIO_MEMSET(invalid[2], 0xFF, 32);
+  for (size_t i = 0; i < 3; ++i) {
+    FIO_ASSERT(fio_ecdsa_p256_sign_raw(r, s, hash, invalid[i]) == -1,
+               "P-256 raw signing must reject invalid scalar %zu", i);
+    FIO_ASSERT(fio_ecdsa_p256_sign(der, &der_len, sizeof(der), hash,
+                                    invalid[i]) == -1,
+               "P-256 DER signing must reject invalid scalar %zu", i);
+  }
+  FIO_ASSERT(!FIO_MEMCMP(r, expect_r, sizeof(r)) &&
+                 !FIO_MEMCMP(s, expect_s, sizeof(s)),
+             "P-256 raw signing failure must leave outputs unchanged");
+  FIO_ASSERT(fio_ecdsa_p256_sign(NULL, &der_len, sizeof(der), hash, sk) == -1 &&
+                 fio_ecdsa_p256_sign(der, NULL, sizeof(der), hash, sk) == -1 &&
+                 fio_ecdsa_p256_sign(der, &der_len, 71, hash, sk) == -1 &&
+                 fio_ecdsa_p256_sign(der, &der_len, sizeof(der), NULL, sk) == -1 &&
+                 fio_ecdsa_p256_sign(der, &der_len, sizeof(der), hash, NULL) == -1,
+             "P-256 DER signing must retain argument validation");
+  FIO_ASSERT(der_len == 123 && !FIO_MEMCMP(der, expect_der, sizeof(der)),
+             "P-256 DER signing failure must leave buffer and length unchanged");
+}
+
 /* *****************************************************************************
 P-256 OpenSSL Cross-Validation (library only)
 ***************************************************************************** */
@@ -923,6 +1013,18 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p256_openssl_verify)(void) {
              "OpenSSL public key setup failed");
   FIO_ASSERT(ECDSA_verify(0, msg_hash.u8, 32, sig, (int)sig_len, key) == 1,
              "OpenSSL should verify generated P-256 ECDSA signature");
+  {
+    uint8_t r[32], s[32];
+    FIO_ASSERT(!fio_ecdsa_p256_sign_raw(r, s, msg_hash.u8, secret_key),
+               "P-256 raw signing for OpenSSL cross-check failed");
+    size_t r_len = fio___p256_encode_der_integer(sig + 2, r);
+    size_t s_len = fio___p256_encode_der_integer(sig + 2 + r_len, s);
+    sig[0] = 0x30;
+    sig[1] = (uint8_t)(r_len + s_len);
+    sig_len = 2 + r_len + s_len;
+    FIO_ASSERT(ECDSA_verify(0, msg_hash.u8, 32, sig, (int)sig_len, key) == 1,
+               "OpenSSL should verify generated raw P-256 signature");
+  }
   { /* OpenSSL's compressed encoding: same bytes, verifies natively */
     uint8_t comp[33], ours[33];
     FIO_ASSERT(EC_POINT_point2oct(group,
@@ -982,6 +1084,7 @@ int main(void) {
   FIO_NAME_TEST(stl, p256_ecdhe_invalid_inputs)();
   FIO_NAME_TEST(stl, p256_ecdhe_compressed)();
   FIO_NAME_TEST(stl, p256_sign_verify_roundtrip)();
+  FIO_NAME_TEST(stl, p256_sign_raw)();
 #if HAVE_OPENSSL
   FIO_NAME_TEST(stl, p256_openssl_verify)();
 #endif

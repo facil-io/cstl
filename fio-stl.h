@@ -58548,6 +58548,27 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
                               const uint8_t secret_key[32]);
 
 /**
+ * Signs a message hash using ECDSA P-256 with raw r,s outputs.
+ *
+ * Uses the same randomized signing implementation as fio_ecdsa_p256_sign.
+ * All buffers are caller-owned; no allocation is performed. Independent calls
+ * may run concurrently when output buffers are not shared.
+ *
+ * @param r Output: 32-byte r component, big-endian (including leading zeros)
+ * @param s Output: 32-byte s component, big-endian (including leading zeros);
+ *          must not overlap r
+ * @param msg_hash SHA-256 hash of the message (32 bytes; not hashed internally)
+ * @param secret_key 32-byte secret key (big-endian scalar in [1, n-1])
+ * @return 0 on success, -1 on NULL arguments, an invalid secret scalar, or
+ *         signing failure. Outputs are unchanged on failure. A retry uses a
+ *         fresh random nonce and need not produce the same signature.
+ */
+SFUNC int fio_ecdsa_p256_sign_raw(uint8_t r[32],
+                                  uint8_t s[32],
+                                  const uint8_t msg_hash[32],
+                                  const uint8_t secret_key[32]);
+
+/**
  * Verifies an ECDSA P-256 signature with raw r,s values.
  *
  * @param r The r component of the signature (32 bytes, big-endian)
@@ -60073,12 +60094,11 @@ FIO_SFUNC size_t fio___p256_encode_der_integer(uint8_t *out,
   return 2 + len;
 }
 
-SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
-                              size_t *sig_len,
-                              size_t sig_capacity,
-                              const uint8_t msg_hash[32],
-                              const uint8_t secret_key[32]) {
-  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 72)
+SFUNC int fio_ecdsa_p256_sign_raw(uint8_t r[32],
+                                  uint8_t s[32],
+                                  const uint8_t msg_hash[32],
+                                  const uint8_t secret_key[32]) {
+  if (!r || !s || !msg_hash || !secret_key)
     return -1;
 
   int rc = -1;
@@ -60088,7 +60108,6 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
   fio___p256_point_jacobian_s R_jac = {0};
   uint8_t k_bytes[32] = {0};
   uint8_t r_bytes[32] = {0}, s_bytes[32] = {0};
-  uint8_t r_der[35] = {0}, s_der[35] = {0};
 
 #define FIO___P256_SIGN_CLEAR_ATTEMPT()                                        \
   do {                                                                         \
@@ -60100,8 +60119,6 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
     fio_secure_zero(k_bytes, sizeof(k_bytes));                                 \
     fio_secure_zero(r_bytes, sizeof(r_bytes));                                 \
     fio_secure_zero(s_bytes, sizeof(s_bytes));                                 \
-    fio_secure_zero(r_der, sizeof(r_der));                                     \
-    fio_secure_zero(s_der, sizeof(s_der));                                     \
     fio_secure_zero(&R_jac, sizeof(R_jac));                                    \
     fio_secure_zero(&R_aff, sizeof(R_aff));                                    \
   } while (0)
@@ -60196,19 +60213,8 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
     fio_u2buf64_be(s_bytes + 16, s_scalar[1]);
     fio_u2buf64_be(s_bytes + 24, s_scalar[0]);
 
-    size_t r_der_len = fio___p256_encode_der_integer(r_der, r_bytes);
-    size_t s_der_len = fio___p256_encode_der_integer(s_der, s_bytes);
-    size_t seq_content_len = r_der_len + s_der_len;
-    size_t total_len = 2 + seq_content_len;
-
-    if (total_len > sig_capacity)
-      goto cleanup;
-
-    sig[0] = 0x30;
-    sig[1] = (uint8_t)seq_content_len;
-    FIO_MEMCPY(sig + 2, r_der, r_der_len);
-    FIO_MEMCPY(sig + 2 + r_der_len, s_der, s_der_len);
-    *sig_len = total_len;
+    FIO_MEMCPY(r, r_bytes, 32);
+    FIO_MEMCPY(s, s_bytes, 32);
     rc = 0;
     goto cleanup;
   }
@@ -60219,6 +60225,28 @@ cleanup:
   fio_secure_zero(&g, sizeof(g));
   FIO___P256_SIGN_CLEAR_ATTEMPT();
 #undef FIO___P256_SIGN_CLEAR_ATTEMPT
+  return rc;
+}
+
+SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
+                              size_t *sig_len,
+                              size_t sig_capacity,
+                              const uint8_t msg_hash[32],
+                              const uint8_t secret_key[32]) {
+  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 72)
+    return -1;
+
+  uint8_t r[32] = {0}, s[32] = {0};
+  int rc = fio_ecdsa_p256_sign_raw(r, s, msg_hash, secret_key);
+  if (!rc) {
+    size_t r_der_len = fio___p256_encode_der_integer(sig + 2, r);
+    size_t s_der_len = fio___p256_encode_der_integer(sig + 2 + r_der_len, s);
+    sig[0] = 0x30;
+    sig[1] = (uint8_t)(r_der_len + s_der_len);
+    *sig_len = 2 + r_der_len + s_der_len;
+  }
+  fio_secure_zero(r, sizeof(r));
+  fio_secure_zero(s, sizeof(s));
   return rc;
 }
 
@@ -60407,9 +60435,9 @@ Copyright and License: see header file (000 copyright.h) or top of file
 /* *****************************************************************************
 P-384 (secp384r1) ECDSA Module
 
-This module provides ECDSA signature verification and signing for the P-384
-curve, primarily for TLS 1.3 certificate chain validation (Let's Encrypt root
-CAs) and P-384 certificate keys (CertificateVerify signing).
+This module provides ECDSA signature verification and signing, key generation,
+and ECDH shared-secret derivation for the P-384 curve, including TLS 1.3
+certificate chain validation and P-384 certificate keys.
 
 Secret scalars (private keys, nonces) only reach the constant-time Montgomery
 ladder and the branch-free field / scalar arithmetic; verification keeps a
@@ -60480,6 +60508,25 @@ SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
                               const uint8_t secret_key[48]);
 
 /**
+ * Signs a message hash using ECDSA P-384 (random nonce), returning raw r and s.
+ *
+ * All buffers are caller-owned and must not overlap. No allocation or shared
+ * mutable state; independent calls are thread-safe. Uses the same nonce source
+ * and at most 100 attempts as DER signing.
+ *
+ * @param r Output: 48-byte r component (big-endian)
+ * @param s Output: 48-byte s component (big-endian)
+ * @param msg_hash SHA-384 hash of the message (48 bytes)
+ * @param secret_key 48-byte secret key (scalar, big-endian), in [1, n-1]
+ * @return 0 on success, -1 on NULL arguments, an out-of-range secret key or
+ *         signing failure; outputs are unchanged on failure. Retrying is safe.
+ */
+SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
+                                 uint8_t s[48],
+                                 const uint8_t msg_hash[48],
+                                 const uint8_t secret_key[48]);
+
+/**
  * Derives the P-384 public key for an existing secret key (`Q = d * G`).
  *
  * Uses the constant-time scalar multiplication ladder.
@@ -60504,6 +60551,27 @@ SFUNC int fio_p384_public_key(uint8_t public_key[97],
  *         (a broken random source); `secret_key` is then zeroed.
  */
 SFUNC int fio_p384_keypair(uint8_t secret_key[48], uint8_t public_key[97]);
+
+/**
+ * Computes the P-384 ECDH shared secret using the constant-time scalar ladder.
+ *
+ * Buffers are caller-owned and must not overlap. No allocation, randomness or
+ * shared mutable state; independent calls are thread-safe. The raw output must
+ * be passed through a suitable KDF before use as a symmetric key.
+ *
+ * @param shared_secret Output: 48-byte x-coordinate (big-endian)
+ * @param secret_key 48-byte secret scalar (big-endian), in [1, n-1]
+ * @param their_public_key SEC 1 peer key: uncompressed (97 bytes) or
+ *                         compressed (49 bytes), canonical and on-curve
+ * @param their_public_key_len Length of their_public_key (97 or 49)
+ * @return 0 on success, -1 on NULL arguments, invalid keys, infinity or an
+ *         all-zero result. Output is unchanged for NULL arguments and zeroed
+ *         on other failures. Retrying with valid inputs is safe.
+ */
+SFUNC int fio_p384_shared_secret(uint8_t shared_secret[48],
+                                 const uint8_t secret_key[48],
+                                 const uint8_t *their_public_key,
+                                 size_t their_public_key_len);
 
 /* *****************************************************************************
 Implementation - possibly externed functions.
@@ -61720,6 +61788,19 @@ FIO_SFUNC int fio___p384_parse_der_signature(uint8_t r[48],
 ECDSA Verification
 ***************************************************************************** */
 
+/** Validate an affine public point whose coordinates are already canonical. */
+FIO_SFUNC int fio___p384_point_validate(const fio___p384_point_affine_s *q) {
+  fio___p384_fe_s y2, x3, t;
+  fio___p384_fe_sqr(y2, q->y);
+  fio___p384_fe_sqr(t, q->x);
+  fio___p384_fe_mul(x3, t, q->x);
+  fio___p384_fe_sub(t, x3, q->x);
+  fio___p384_fe_sub(t, t, q->x);
+  fio___p384_fe_sub(t, t, q->x);
+  fio___p384_fe_add(t, t, FIO___P384_B);
+  return fio___p384_fe_eq(y2, t) ? -1 : 0;
+}
+
 SFUNC int fio_ecdsa_p384_verify_raw(const uint8_t r_bytes[48],
                                     const uint8_t s_bytes[48],
                                     const uint8_t msg_hash[48],
@@ -61757,29 +61838,8 @@ SFUNC int fio_ecdsa_p384_verify_raw(const uint8_t r_bytes[48],
       fio___p384_fe_from_bytes_canonical(q.y, pubkey_y))
     return -1;
 
-  /* Verify Q is on the curve: y^2 = x^3 - 3x + b (mod p) */
-  {
-    fio___p384_fe_s y2, x3, t;
-
-    /* y^2 */
-    fio___p384_fe_sqr(y2, q.y);
-
-    /* x^3 */
-    fio___p384_fe_sqr(t, q.x);
-    fio___p384_fe_mul(x3, t, q.x);
-
-    /* x^3 - 3x */
-    fio___p384_fe_sub(t, x3, q.x);
-    fio___p384_fe_sub(t, t, q.x);
-    fio___p384_fe_sub(t, t, q.x);
-
-    /* x^3 - 3x + b */
-    fio___p384_fe_add(t, t, FIO___P384_B);
-
-    /* Check y^2 == x^3 - 3x + b */
-    if (fio___p384_fe_eq(y2, t) != 0)
-      return -1;
-  }
+  if (fio___p384_point_validate(&q))
+    return -1;
 
   /* Compute w = s^(-1) mod n */
   fio___p384_scalar_s w;
@@ -61969,12 +62029,11 @@ FIO_IFUNC void fio___p384_scalar_to_bytes(uint8_t out[48],
   fio___p384_fe_to_bytes(out, a);
 }
 
-SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
-                              size_t *sig_len,
-                              size_t sig_capacity,
-                              const uint8_t msg_hash[48],
-                              const uint8_t secret_key[48]) {
-  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 104)
+SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
+                                 uint8_t s[48],
+                                 const uint8_t msg_hash[48],
+                                 const uint8_t secret_key[48]) {
+  if (!r || !s || !msg_hash || !secret_key)
     return -1;
 
   int rc = -1;
@@ -61984,7 +62043,6 @@ SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
   fio___p384_point_jacobian_s R_jac = {0};
   uint8_t k_bytes[48] = {0};
   uint8_t r_bytes[48] = {0}, s_bytes[48] = {0};
-  uint8_t r_der[51] = {0}, s_der[51] = {0};
 
 #define FIO___P384_SIGN_CLEAR_ATTEMPT()                                        \
   do {                                                                         \
@@ -61996,8 +62054,6 @@ SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
     fio_secure_zero(k_bytes, sizeof(k_bytes));                                 \
     fio_secure_zero(r_bytes, sizeof(r_bytes));                                 \
     fio_secure_zero(s_bytes, sizeof(s_bytes));                                 \
-    fio_secure_zero(r_der, sizeof(r_der));                                     \
-    fio_secure_zero(s_der, sizeof(s_der));                                     \
     fio_secure_zero(&R_jac, sizeof(R_jac));                                    \
     fio_secure_zero(&R_aff, sizeof(R_aff));                                    \
   } while (0)
@@ -62079,19 +62135,8 @@ SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
     fio___p384_scalar_to_bytes(r_bytes, r_scalar);
     fio___p384_scalar_to_bytes(s_bytes, s_scalar);
 
-    size_t r_der_len = fio___p384_encode_der_integer(r_der, r_bytes);
-    size_t s_der_len = fio___p384_encode_der_integer(s_der, s_bytes);
-    size_t seq_content_len = r_der_len + s_der_len;
-    size_t total_len = 2 + seq_content_len;
-
-    if (total_len > sig_capacity)
-      goto cleanup;
-
-    sig[0] = 0x30;
-    sig[1] = (uint8_t)seq_content_len; /* <= 102: short form */
-    FIO_MEMCPY(sig + 2, r_der, r_der_len);
-    FIO_MEMCPY(sig + 2 + r_der_len, s_der, s_der_len);
-    *sig_len = total_len;
+    FIO_MEMCPY(r, r_bytes, 48);
+    FIO_MEMCPY(s, s_bytes, 48);
     rc = 0;
     goto cleanup;
   }
@@ -62105,8 +62150,35 @@ cleanup:
   return rc;
 }
 
+SFUNC int fio_ecdsa_p384_sign(uint8_t *sig,
+                              size_t *sig_len,
+                              size_t sig_capacity,
+                              const uint8_t msg_hash[48],
+                              const uint8_t secret_key[48]) {
+  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 104)
+    return -1;
+
+  uint8_t r[48] = {0}, s[48] = {0};
+  uint8_t r_der[51] = {0}, s_der[51] = {0};
+  int rc = fio_ecdsa_p384_sign_raw(r, s, msg_hash, secret_key);
+  if (!rc) {
+    size_t r_len = fio___p384_encode_der_integer(r_der, r);
+    size_t s_len = fio___p384_encode_der_integer(s_der, s);
+    sig[0] = 0x30;
+    sig[1] = (uint8_t)(r_len + s_len); /* <= 102: short form */
+    FIO_MEMCPY(sig + 2, r_der, r_len);
+    FIO_MEMCPY(sig + 2 + r_len, s_der, s_len);
+    *sig_len = 2 + r_len + s_len;
+  }
+  fio_secure_zero(r, sizeof(r));
+  fio_secure_zero(s, sizeof(s));
+  fio_secure_zero(r_der, sizeof(r_der));
+  fio_secure_zero(s_der, sizeof(s_der));
+  return rc;
+}
+
 /* *****************************************************************************
-P-384 Key Derivation / Generation
+P-384 Key Derivation / Generation / ECDH
 ***************************************************************************** */
 
 SFUNC int fio_p384_public_key(uint8_t public_key[97],
@@ -62162,6 +62234,60 @@ SFUNC int fio_p384_keypair(uint8_t secret_key[48], uint8_t public_key[97]) {
   }
   fio_secure_zero(secret_key, 48);
   return -1;
+}
+
+SFUNC int fio_p384_shared_secret(uint8_t shared_secret[48],
+                                 const uint8_t secret_key[48],
+                                 const uint8_t *their_public_key,
+                                 size_t their_public_key_len) {
+  if (!shared_secret || !secret_key || !their_public_key)
+    return -1;
+
+  int rc = -1;
+  fio___p384_point_affine_s their_point = {0}, result_aff = {0};
+  fio___p384_point_jacobian_s result_jac = {0};
+  fio___p384_scalar_s k = {0};
+
+  if (their_public_key_len == 97) {
+    if (their_public_key[0] != 0x04)
+      goto cleanup;
+    if (fio___p384_fe_from_bytes_canonical(their_point.x,
+                                           their_public_key + 1) ||
+        fio___p384_fe_from_bytes_canonical(their_point.y,
+                                           their_public_key + 49))
+      goto cleanup;
+  } else if (their_public_key_len == 49) {
+    if (fio___p384_point_decompress(&their_point, their_public_key))
+      goto cleanup;
+  } else {
+    goto cleanup;
+  }
+  if (fio___p384_point_validate(&their_point))
+    goto cleanup;
+
+  fio___p384_scalar_from_bytes(k, secret_key);
+  if (fio___p384_scalar_ct_is_zero(k) | fio___p384_scalar_ct_gte_n(k))
+    goto cleanup;
+
+  fio___p384_point_mul(&result_jac, k, &their_point);
+  if (fio___p384_point_is_infinity(&result_jac))
+    goto cleanup;
+  fio___p384_point_to_affine(&result_aff, &result_jac);
+  fio___p384_fe_to_bytes(shared_secret, result_aff.x);
+
+  uint8_t zero_check = 0;
+  for (size_t i = 0; i < 48; ++i)
+    zero_check |= shared_secret[i];
+  rc = zero_check ? 0 : -1;
+
+cleanup:
+  if (rc)
+    fio_secure_zero(shared_secret, 48);
+  fio_secure_zero(k, sizeof(k));
+  fio_secure_zero(&their_point, sizeof(their_point));
+  fio_secure_zero(&result_jac, sizeof(result_jac));
+  fio_secure_zero(&result_aff, sizeof(result_aff));
+  return rc;
 }
 
 /* *****************************************************************************

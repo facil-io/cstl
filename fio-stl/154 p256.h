@@ -73,6 +73,27 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
                               const uint8_t secret_key[32]);
 
 /**
+ * Signs a message hash using ECDSA P-256 with raw r,s outputs.
+ *
+ * Uses the same randomized signing implementation as fio_ecdsa_p256_sign.
+ * All buffers are caller-owned; no allocation is performed. Independent calls
+ * may run concurrently when output buffers are not shared.
+ *
+ * @param r Output: 32-byte r component, big-endian (including leading zeros)
+ * @param s Output: 32-byte s component, big-endian (including leading zeros);
+ *          must not overlap r
+ * @param msg_hash SHA-256 hash of the message (32 bytes; not hashed internally)
+ * @param secret_key 32-byte secret key (big-endian scalar in [1, n-1])
+ * @return 0 on success, -1 on NULL arguments, an invalid secret scalar, or
+ *         signing failure. Outputs are unchanged on failure. A retry uses a
+ *         fresh random nonce and need not produce the same signature.
+ */
+SFUNC int fio_ecdsa_p256_sign_raw(uint8_t r[32],
+                                  uint8_t s[32],
+                                  const uint8_t msg_hash[32],
+                                  const uint8_t secret_key[32]);
+
+/**
  * Verifies an ECDSA P-256 signature with raw r,s values.
  *
  * @param r The r component of the signature (32 bytes, big-endian)
@@ -1598,12 +1619,11 @@ FIO_SFUNC size_t fio___p256_encode_der_integer(uint8_t *out,
   return 2 + len;
 }
 
-SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
-                              size_t *sig_len,
-                              size_t sig_capacity,
-                              const uint8_t msg_hash[32],
-                              const uint8_t secret_key[32]) {
-  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 72)
+SFUNC int fio_ecdsa_p256_sign_raw(uint8_t r[32],
+                                  uint8_t s[32],
+                                  const uint8_t msg_hash[32],
+                                  const uint8_t secret_key[32]) {
+  if (!r || !s || !msg_hash || !secret_key)
     return -1;
 
   int rc = -1;
@@ -1613,7 +1633,6 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
   fio___p256_point_jacobian_s R_jac = {0};
   uint8_t k_bytes[32] = {0};
   uint8_t r_bytes[32] = {0}, s_bytes[32] = {0};
-  uint8_t r_der[35] = {0}, s_der[35] = {0};
 
 #define FIO___P256_SIGN_CLEAR_ATTEMPT()                                        \
   do {                                                                         \
@@ -1625,8 +1644,6 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
     fio_secure_zero(k_bytes, sizeof(k_bytes));                                 \
     fio_secure_zero(r_bytes, sizeof(r_bytes));                                 \
     fio_secure_zero(s_bytes, sizeof(s_bytes));                                 \
-    fio_secure_zero(r_der, sizeof(r_der));                                     \
-    fio_secure_zero(s_der, sizeof(s_der));                                     \
     fio_secure_zero(&R_jac, sizeof(R_jac));                                    \
     fio_secure_zero(&R_aff, sizeof(R_aff));                                    \
   } while (0)
@@ -1721,19 +1738,8 @@ SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
     fio_u2buf64_be(s_bytes + 16, s_scalar[1]);
     fio_u2buf64_be(s_bytes + 24, s_scalar[0]);
 
-    size_t r_der_len = fio___p256_encode_der_integer(r_der, r_bytes);
-    size_t s_der_len = fio___p256_encode_der_integer(s_der, s_bytes);
-    size_t seq_content_len = r_der_len + s_der_len;
-    size_t total_len = 2 + seq_content_len;
-
-    if (total_len > sig_capacity)
-      goto cleanup;
-
-    sig[0] = 0x30;
-    sig[1] = (uint8_t)seq_content_len;
-    FIO_MEMCPY(sig + 2, r_der, r_der_len);
-    FIO_MEMCPY(sig + 2 + r_der_len, s_der, s_der_len);
-    *sig_len = total_len;
+    FIO_MEMCPY(r, r_bytes, 32);
+    FIO_MEMCPY(s, s_bytes, 32);
     rc = 0;
     goto cleanup;
   }
@@ -1744,6 +1750,28 @@ cleanup:
   fio_secure_zero(&g, sizeof(g));
   FIO___P256_SIGN_CLEAR_ATTEMPT();
 #undef FIO___P256_SIGN_CLEAR_ATTEMPT
+  return rc;
+}
+
+SFUNC int fio_ecdsa_p256_sign(uint8_t *sig,
+                              size_t *sig_len,
+                              size_t sig_capacity,
+                              const uint8_t msg_hash[32],
+                              const uint8_t secret_key[32]) {
+  if (!sig || !sig_len || !msg_hash || !secret_key || sig_capacity < 72)
+    return -1;
+
+  uint8_t r[32] = {0}, s[32] = {0};
+  int rc = fio_ecdsa_p256_sign_raw(r, s, msg_hash, secret_key);
+  if (!rc) {
+    size_t r_der_len = fio___p256_encode_der_integer(sig + 2, r);
+    size_t s_der_len = fio___p256_encode_der_integer(sig + 2 + r_der_len, s);
+    sig[0] = 0x30;
+    sig[1] = (uint8_t)(r_der_len + s_der_len);
+    *sig_len = 2 + r_der_len + s_der_len;
+  }
+  fio_secure_zero(r, sizeof(r));
+  fio_secure_zero(s, sizeof(s));
   return rc;
 }
 

@@ -9,6 +9,9 @@ Signing: constant-time field reduction / Barrett scalar reduction vs long
 division references, the constant-time ladder vs variable-time multiplication
 (random and edge scalars), public key derivation vectors, sign/verify round
 trips, invalid key rejection, and OpenSSL sign/verify/derivation cross-checks.
+Additive APIs: raw signing, DER failure-output preservation, ECDH known vector,
+bilateral agreement, compressed peers, invalid scalars/points, NULL arguments,
+output clearing, and OpenSSL raw-signature / ECDH interoperability.
 Verification edges: an independently generated R.x >= n vector (r = R.x - n,
 also checked by OpenSSL) and NULL arguments.
 Performance loops are intentionally omitted.
@@ -1330,6 +1333,188 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p384_verify_edges)(void) {
 }
 
 /* *****************************************************************************
+P-384 Additive API Correctness / Error Contracts
+***************************************************************************** */
+
+/** Check ECDH rejection and the non-NULL-input output-zeroing contract. */
+FIO_SFUNC void fio___p384_test_shared_reject(const uint8_t sk[48],
+                                            const uint8_t *pk,
+                                            size_t len) {
+  uint8_t out[48], zero[48] = {0};
+  FIO_MEMSET(out, 0xA5, sizeof(out));
+  FIO_ASSERT(fio_p384_shared_secret(out, sk, pk, len) == -1 &&
+                 !FIO_MEMCMP(out, zero, sizeof(out)),
+             "P-384 ECDH invalid input must fail and zero output");
+}
+
+FIO_SFUNC void FIO_NAME_TEST(stl, p384_shared_secret)(void) {
+  uint8_t a[48] = {0}, b[48] = {0}, ap[97], bp[97], c[49];
+  uint8_t ab[48], ba[48], want[48], bad[97], invalid[48];
+  a[47] = 1;
+  b[47] = 3;
+  FIO_ASSERT(!fio_p384_public_key(ap, a) && !fio_p384_public_key(bp, b),
+             "P-384 ECDH vector setup failed");
+  fio___p384_test_hex(want, 48,
+                     "077A41D4606FFA1464793C7E5FDC7D98CB9D3910202DCD06"
+                     "BEA4F240D3566DA6B408BBAE5026580D02D7E5C70500C831");
+  FIO_ASSERT(!fio_p384_shared_secret(ab, a, bp, 97) &&
+                 !fio_p384_shared_secret(ba, b, ap, 97) &&
+                 !FIO_MEMCMP(ab, want, 48) && !FIO_MEMCMP(ab, ba, 48),
+             "P-384 ECDH known 1 * (3G) vector failed");
+  fio___p384_test_compress(c, bp);
+  FIO_ASSERT(!fio_p384_shared_secret(ba, a, c, 49) &&
+                 !FIO_MEMCMP(ab, ba, 48),
+             "P-384 ECDH compressed vector failed");
+  c[0] ^= 1;
+  FIO_ASSERT(!fio_p384_shared_secret(ba, a, c, 49) &&
+                 !FIO_MEMCMP(ab, ba, 48),
+             "P-384 ECDH negated peer should retain x-coordinate");
+
+  for (size_t i = 0; i < 4; ++i) {
+    FIO_ASSERT(!fio_p384_keypair(a, ap) && !fio_p384_keypair(b, bp) &&
+                   !fio_p384_shared_secret(ab, a, bp, 97) &&
+                   !fio_p384_shared_secret(ba, b, ap, 97) &&
+                   !FIO_MEMCMP(ab, ba, 48),
+               "P-384 ECDH bilateral agreement failed");
+    fio___p384_test_compress(c, bp);
+    FIO_ASSERT(!fio_p384_shared_secret(ba, a, c, 49) &&
+                   !FIO_MEMCMP(ab, ba, 48),
+               "P-384 ECDH compressed/uncompressed mismatch");
+  }
+  fio___p384_fe_to_bytes(a, FIO___P384_N);
+  --a[47];
+  FIO_ASSERT(!fio_p384_shared_secret(ab, a, bp, 97) &&
+                 !FIO_MEMCMP(ab, bp + 1, 48),
+             "P-384 ECDH n-1 scalar should give peer x-coordinate");
+
+  FIO_MEMSET(invalid, 0, sizeof(invalid));
+  fio___p384_test_shared_reject(invalid, bp, 97);
+  fio___p384_fe_to_bytes(invalid, FIO___P384_N);
+  fio___p384_test_shared_reject(invalid, bp, 97);
+  ++invalid[47];
+  fio___p384_test_shared_reject(invalid, bp, 97);
+  FIO_MEMSET(invalid, 0xFF, sizeof(invalid));
+  fio___p384_test_shared_reject(invalid, bp, 97);
+
+  static const size_t bad_lengths[] = {0, 1, 48, 50, 65, 96, 98};
+  for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(*bad_lengths); ++i)
+    fio___p384_test_shared_reject(a, bp, bad_lengths[i]);
+  static const uint8_t bad_prefix[] = {0, 1, 2, 3, 5, 6, 7, 0xFF};
+  FIO_MEMCPY(bad, bp, 97);
+  for (size_t i = 0; i < sizeof(bad_prefix); ++i) {
+    bad[0] = bad_prefix[i];
+    fio___p384_test_shared_reject(a, bad, 97);
+  }
+  fio___p384_test_compress(c, bp);
+  c[0] = 4;
+  fio___p384_test_shared_reject(a, c, 49);
+  FIO_MEMSET(bad, 0, sizeof(bad));
+  bad[0] = 4; /* Off-curve (0,0), not an encoded infinity. */
+  fio___p384_test_shared_reject(a, bad, 97);
+  FIO_MEMCPY(bad, bp, 97);
+  fio___p384_fe_to_bytes(bad + 1, FIO___P384_P);
+  fio___p384_test_shared_reject(a, bad, 97);
+  FIO_MEMCPY(bad, bp, 97);
+  fio___p384_fe_to_bytes(bad + 49, FIO___P384_P);
+  fio___p384_test_shared_reject(a, bad, 97);
+  c[0] = 2;
+  fio___p384_fe_to_bytes(c + 1, FIO___P384_P);
+  fio___p384_test_shared_reject(a, c, 49);
+  /* Reuse SEC 1 decompression to obtain a malformed compressed peer. */
+  for (unsigned i = 0; i < 256; ++i) {
+    fio___p384_point_affine_s pt;
+    FIO_MEMSET(c + 1, 0, 48);
+    c[48] = (uint8_t)i;
+    if (fio___p384_point_decompress(&pt, c)) {
+      fio___p384_test_shared_reject(a, c, 49);
+      break;
+    }
+    FIO_ASSERT(i < 255, "P-384 malformed compressed peer fixture missing");
+  }
+  FIO_MEMSET(ab, 0xA5, sizeof(ab));
+  FIO_MEMCPY(want, ab, sizeof(ab));
+  FIO_ASSERT(fio_p384_shared_secret(NULL, a, bp, 97) == -1 &&
+                 fio_p384_shared_secret(ab, NULL, bp, 97) == -1 &&
+                 fio_p384_shared_secret(ab, a, NULL, 97) == -1 &&
+                 !FIO_MEMCMP(ab, want, 48),
+             "P-384 ECDH NULL arguments must fail without output writes");
+  fio_secure_zero(a, sizeof(a));
+  fio_secure_zero(b, sizeof(b));
+  fio_secure_zero(ab, sizeof(ab));
+  fio_secure_zero(ba, sizeof(ba));
+}
+
+FIO_SFUNC void FIO_NAME_TEST(stl, p384_sign_raw)(void) {
+  uint8_t d[48], r[48], s[48], h[48], sig[104], want[48], pk[97];
+  fio___p384_test_hex(d, 48, fio___p384_test_rfc_d);
+  FIO_MEMCPY(h, nist_hash, sizeof(h));
+  for (size_t i = 0; i < 4; ++i) {
+    FIO_ASSERT(!fio_ecdsa_p384_sign_raw(r, s, h, d) &&
+                   !fio_ecdsa_p384_verify_raw(r, s, h, nist_pub + 1,
+                                               nist_pub + 49),
+               "P-384 raw sign/verify failed");
+    size_t r_len = fio___p384_encode_der_integer(sig + 2, r);
+    size_t s_len = fio___p384_encode_der_integer(sig + 2 + r_len, s);
+    sig[0] = 0x30;
+    sig[1] = (uint8_t)(r_len + s_len);
+    FIO_ASSERT(!fio_ecdsa_p384_verify(sig, 2 + r_len + s_len, h, nist_pub, 97),
+               "P-384 raw signature DER encoding failed");
+    h[0] ^= 1;
+    FIO_ASSERT(fio_ecdsa_p384_verify_raw(r, s, h, nist_pub + 1, nist_pub + 49),
+               "P-384 raw signature must reject wrong hash");
+    FIO_MEMSET(h, i & 1 ? 0 : 0xFF, sizeof(h));
+  }
+  fio___p384_fe_to_bytes(d, FIO___P384_N);
+  --d[47];
+  FIO_ASSERT(!fio_p384_public_key(pk, d) &&
+                 !fio_ecdsa_p384_sign_raw(r, s, h, d) &&
+                 !fio_ecdsa_p384_verify_raw(r, s, h, pk + 1, pk + 49),
+             "P-384 raw sign n-1 key failed");
+  FIO_MEMSET(r, 0xA5, 48);
+  FIO_MEMSET(s, 0xA5, 48);
+  FIO_MEMCPY(want, r, 48);
+  FIO_ASSERT(fio_ecdsa_p384_sign_raw(NULL, s, h, d) == -1 &&
+                 fio_ecdsa_p384_sign_raw(r, NULL, h, d) == -1 &&
+                 fio_ecdsa_p384_sign_raw(r, s, NULL, d) == -1 &&
+                 fio_ecdsa_p384_sign_raw(r, s, h, NULL) == -1,
+             "P-384 raw sign must reject every NULL argument");
+  for (size_t i = 0; i < 4; ++i) {
+    if (i == 0)
+      FIO_MEMSET(d, 0, 48);
+    else if (i == 1)
+      fio___p384_fe_to_bytes(d, FIO___P384_N);
+    else if (i == 2)
+      ++d[47];
+    else
+      FIO_MEMSET(d, 0xFF, 48);
+    size_t sig_len = 123;
+    FIO_MEMSET(sig, 0xA5, sizeof(sig));
+    FIO_ASSERT(fio_ecdsa_p384_sign_raw(r, s, h, d) == -1 &&
+                   !FIO_MEMCMP(r, want, 48) && !FIO_MEMCMP(s, want, 48),
+               "P-384 raw sign invalid key must preserve outputs");
+    FIO_ASSERT(fio_ecdsa_p384_sign(sig, &sig_len, sizeof(sig), h, d) == -1 &&
+                   sig_len == 123,
+               "P-384 DER sign failure must preserve length");
+    for (size_t j = 0; j < sizeof(sig); ++j)
+      FIO_ASSERT(sig[j] == 0xA5, "P-384 DER sign failure modified output");
+  }
+  {
+    size_t sig_len = 123;
+    FIO_MEMSET(sig, 0xA5, sizeof(sig));
+    FIO_ASSERT(fio_ecdsa_p384_sign(NULL, &sig_len, 104, h, d) == -1 &&
+                   fio_ecdsa_p384_sign(sig, NULL, 104, h, d) == -1 &&
+                   fio_ecdsa_p384_sign(sig, &sig_len, 104, NULL, d) == -1 &&
+                   fio_ecdsa_p384_sign(sig, &sig_len, 104, h, NULL) == -1 &&
+                   fio_ecdsa_p384_sign(sig, &sig_len, 103, h, d) == -1 &&
+                   sig_len == 123,
+               "P-384 DER argument failures must preserve length");
+    for (size_t j = 0; j < sizeof(sig); ++j)
+      FIO_ASSERT(sig[j] == 0xA5, "P-384 DER argument failure modified output");
+  }
+  fio_secure_zero(d, sizeof(d));
+}
+
+/* *****************************************************************************
 P-384 OpenSSL Cross-Validation (compressed public keys)
 ***************************************************************************** */
 
@@ -1428,6 +1613,25 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p384_openssl_sign)(void) {
       FIO_ASSERT(ECDSA_verify(0, h, 48, sig, (int)sig_len, key) != 1,
                  "OpenSSL verified our P-384 signature for a wrong hash");
       h[0] ^= 1;
+      {
+        uint8_t raw_r[48], raw_s[48], shared[48], expected[48];
+        ECDSA_SIG *raw_sig = ECDSA_SIG_new();
+        FIO_ASSERT(raw_sig && !fio_ecdsa_p384_sign_raw(raw_r, raw_s, h, sk),
+                   "P-384 raw/OpenSSL signature setup failed");
+        BIGNUM *r = BN_bin2bn(raw_r, 48, NULL);
+        BIGNUM *s = BN_bin2bn(raw_s, 48, NULL);
+        FIO_ASSERT(r && s && ECDSA_SIG_set0(raw_sig, r, s) == 1 &&
+                       ECDSA_do_verify(h, 48, raw_sig, key) == 1,
+                   "OpenSSL failed to verify P-384 raw signature");
+        ECDSA_SIG_free(raw_sig);
+        FIO_ASSERT(EC_POINT_oct2point(group, pt, nist_pub, 97, NULL) == 1 &&
+                       ECDH_compute_key(expected, 48, pt, key, NULL) == 48 &&
+                       !fio_p384_shared_secret(shared, sk, nist_pub, 97) &&
+                       !FIO_MEMCMP(shared, expected, 48),
+                   "P-384 ECDH differs from OpenSSL");
+        fio_secure_zero(shared, sizeof(shared));
+        fio_secure_zero(expected, sizeof(expected));
+      }
       BN_free(d);
       EC_POINT_free(pt);
       EC_KEY_free(key);
@@ -1498,6 +1702,26 @@ FIO_SFUNC int p384_doc_verify_cert_sig(const uint8_t *sig,
   return 0;
 }
 
+FIO_SFUNC int p384_doc_sign_and_verify_raw(const uint8_t hash[48],
+                                            const uint8_t secret_key[48],
+                                            const uint8_t public_key[97]) {
+  uint8_t r[48], s[48];
+  if (fio_ecdsa_p384_sign_raw(r, s, hash, secret_key))
+    return -1;
+  return fio_ecdsa_p384_verify_raw(r, s, hash, public_key + 1, public_key + 49);
+}
+
+FIO_SFUNC int p384_doc_derive_shared(const uint8_t secret_key[48],
+                                     const uint8_t *peer_key,
+                                     size_t peer_key_len) {
+  uint8_t shared[48];
+  if (fio_p384_shared_secret(shared, secret_key, peer_key, peer_key_len))
+    return -1;
+  /* Pass shared through the protocol's KDF here before using it. */
+  fio_secure_zero(shared, sizeof(shared));
+  return 0;
+}
+
 FIO_SFUNC void FIO_NAME_TEST(stl, p384_doc_example)(void) {
   FIO_ASSERT(!p384_doc_sign_and_verify("facil.io", 8),
              "documentation sign_and_verify example failed");
@@ -1511,6 +1735,12 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p384_doc_example)(void) {
                                       sk),
              "documentation example setup failed");
   FIO_MEMCPY(hash, fio_sha384("facil.io", 8).u8, 48);
+  FIO_ASSERT(!p384_doc_sign_and_verify_raw(hash, sk, pk) &&
+                 !p384_doc_derive_shared(sk, pk, sizeof(pk)),
+             "documentation raw signing / ECDH examples failed");
+  FIO_ASSERT(p384_doc_sign_and_verify_raw(hash, NULL, pk) == -1 &&
+                 p384_doc_derive_shared(sk, NULL, 97) == -1,
+             "documentation raw signing / ECDH error paths failed");
   FIO_ASSERT(!p384_doc_verify_cert_sig(sig, sig_len, hash, pk),
              "documentation verify_cert_sig example failed");
   hash[0] ^= 1;
@@ -1538,6 +1768,8 @@ int main(void) {
   FIO_NAME_TEST(stl, p384_ladder)();
   FIO_NAME_TEST(stl, p384_public_key)();
   FIO_NAME_TEST(stl, p384_sign)();
+  FIO_NAME_TEST(stl, p384_sign_raw)();
+  FIO_NAME_TEST(stl, p384_shared_secret)();
   FIO_NAME_TEST(stl, p384_verify_edges)();
   FIO_NAME_TEST(stl, p384_doc_example)();
 #if HAVE_OPENSSL

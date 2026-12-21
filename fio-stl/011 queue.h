@@ -68,7 +68,9 @@ Queue API
 
 /** May be used to initialize global, static memory, queues. */
 #define FIO_QUEUE_STATIC_INIT(queue)                                          \
-  { .consumers = FIO_LIST_INIT((queue).consumers), }
+  {                                                                          \
+    .consumers = { .next = &(queue).consumers, .prev = &(queue).consumers },    \
+  }
 
 /** Initializes a fio_queue_s object. */
 FIO_IFUNC void fio_queue_init(fio_queue_s *q);

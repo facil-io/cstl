@@ -6267,7 +6267,9 @@ FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
   if (!old_len)
     return NULL;
   if (new_len > old_len) {
-#if defined(__linux__)
+    /* Linux alone does not guarantee a declaration: libc feature selection
+     * may have happened before this header defined _GNU_SOURCE. */
+#if defined(__linux__) && defined(MREMAP_MAYMOVE)
     result = mremap(mem, old_len, new_len, 0);
     if (result != MAP_FAILED)
       return result;
