@@ -1,16 +1,12 @@
 # Change Log
 
-### 0.8.6 - upcoming
+### 0.8.6 - 2026-12-23
 
 **BREAK**: (`core`) `fio_lock_i` is now a word-sized lock (`volatile size_t`, was `unsigned char`), so structs embedding a lock grow and change layout. `fio_trylock` and `fio_unlock` now return `bool` (`fio_unlock` returns non-zero if the lock wasn't held).
 
 **BREAK**: (`core`) removes the group (sub-lock) API, which the library itself never used: `FIO_LOCK_SUBLOCK`, `fio_trylock_group`, `fio_lock_group`, `fio_unlock_group`, `fio_trylock_full`, `fio_lock_full`, `fio_unlock_full` and `fio_is_group_locked`. Use a separate `fio_lock_i` per resource instead.
 
 **BREAK**: (`core`) `fio_atomic_load` is now an acquire load (it was sequentially consistent). Code that relies on a load not moving before an earlier store must use a full atomic operation (e.g., `fio_atomic_or(p, 0)`).
-
-**API**: (`core`) adds `fio_atomic_store` (a release store), `FIO_CACHE_LINE_SIZE` and `fio_lock_line_s`, a lock filling its own aligned cache line. A contended lock should sit in its own cache line, so threads waiting for it don't slow down access to nearby data: use `fio_lock_line_s` for static / global locks, and keep embedded locks away from frequently written fields.
-
-**API**: (`core`) adds a draft system page allocator (`fio_mem_sys_alloc`, `fio_mem_sys_realloc`, `fio_mem_sys_free`): zeroed, page-aligned, whole-page memory taken direct from the system (`mmap` / `VirtualAlloc`), for large, long-lived buffers or for backing a custom allocator. Define `FIO_MEM_SYS_FORCE_STATIC` to serve every allocation from a fixed static arena instead (sized by `FIO_MEM_SYS_STATIC_SIZE_LOG`, 256 MiB by default); the static pool is also used automatically on systems without a supported allocator. These functions have external linkage, so multi-translation-unit builds use the usual `FIO_EXTERN` / `FIO_EXTERN_COMPLETE` pattern.
 
 **BREAK**: (`queue`) `FIO_QUEUE` is a new MPMC task queue (`fio-stl/011 queue.h`) that replaces the previous queue. `fio_queue_s` is larger (producers and consumers use separate cache lines), and queues are meant to be allocated statically or embedded in long-lived objects, so `fio_queue_new` and `fio_queue_free` are removed (use `fio_queue_init` / `FIO_QUEUE_STATIC_INIT` and `fio_queue_destroy`). Also removed:
 - `fio_queue_push_urgent`: use a second queue and perform it first.
@@ -19,6 +15,18 @@
 - `FIO_QUEUE_TASKS_PER_ALLOC`: see `FIO_QUEUE_RESERVED_TASK_COUNT`.
 
 The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker per worker group, and woken workers wake others while tasks remain.
+
+**Fix**: (`tls13`) a CertificateVerify must end with its signature (RFC 8446 4.4.3). Trailing bytes were accepted by `fio_tls13_parse_certificate_verify` (and so by the client) and by the server's client CertificateVerify check; they now fail with `decode_error`. This applies to every signature scheme.
+
+**Fix**: (`pem`) `fio_pem_parse_private_key` now zeroes a non-NULL `key` before it checks the PEM input, so a `NULL` or empty input no longer leaves an earlier key's material in place.
+
+**Fix**: (`core`) 64-bit carry math (`fio_math_addc64`, `fio_math_subc64`, `fio_math_mulc64`) now uses `<intrin.h>` intrinsics on MSVC x64. The portable fallbacks are miscompiled by MSVC >= 19.51 at `/O1` / `/O2` (an inlined `fio_math_mulc64` with a constant operand), which broke P-384 (and other carry-math users) in Windows release builds.
+
+**Fix**: (`io`) CTRL+C no longer force-exits workers or logs "abnormal worker exit detected". Each worker got the terminal's SIGINT and then the root process's SIGTERM, and it treated the second signal as an emergency stop. Stop signals within 100ms of the first now count as one request; later ones still force an exit.
+
+**API**: (`core`) adds `fio_atomic_store` (a release store), `FIO_CACHE_LINE_SIZE` and `fio_lock_line_s`, a lock filling its own aligned cache line. A contended lock should sit in its own cache line, so threads waiting for it don't slow down access to nearby data: use `fio_lock_line_s` for static / global locks, and keep embedded locks away from frequently written fields.
+
+**API**: (`core`) adds a draft system page allocator (`fio_mem_sys_alloc`, `fio_mem_sys_realloc`, `fio_mem_sys_free`): zeroed, page-aligned, whole-page memory taken direct from the system (`mmap` / `VirtualAlloc`), for large, long-lived buffers or for backing a custom allocator. Define `FIO_MEM_SYS_FORCE_STATIC` to serve every allocation from a fixed static arena instead (sized by `FIO_MEM_SYS_STATIC_SIZE_LOG`, 256 MiB by default); the static pool is also used automatically on systems without a supported allocator. These functions have external linkage, so multi-translation-unit builds use the usual `FIO_EXTERN` / `FIO_EXTERN_COMPLETE` pattern.
 
 **API**: (`queue`) adds `fio_queue_is_empty`, `fio_queue_perform_try`, `FIO_QUEUE_RESERVED_TASK_COUNT` (the size of the static task pool shared by all queues, default 524288 tasks) and `FIO_QUEUE_DYNAMIC_ALLOC` (if true, the default, tasks are allocated from the heap when the static pool is exhausted; otherwise such a push fails).
 
@@ -45,10 +53,6 @@ The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker 
 - The public key is always derived and checked. An expandedKey must pass the s1 / s2 range and t0 / tr checks of `fio_mldsa44_public_key`. A `both` key's expandedKey must equal the one derived from its seed, and an embedded v2 publicKey must equal the derived key.
 - The native TLS 1.3 backend loads these keys and signs with them (see `tls13`).
 
-**Fix**: (`tls13`) a CertificateVerify must end with its signature (RFC 8446 4.4.3). Trailing bytes were accepted by `fio_tls13_parse_certificate_verify` (and so by the client) and by the server's client CertificateVerify check; they now fail with `decode_error`. This applies to every signature scheme.
-
-**Fix**: (`pem`) `fio_pem_parse_private_key` now zeroes a non-NULL `key` before it checks the PEM input, so a `NULL` or empty input no longer leaves an earlier key's material in place.
-
 **API**: (`tls13`) native TLS 1.3 supports ML-DSA-44 credentials when `FIO_MLDSA` is part of the build (`FIO_TLS13` and `FIO_IO` include it). Adds `FIO_TLS13_SIGNATURE_MLDSA44` (`0x0904`, defined in every build).
 - Implements `mldsa44` from draft-ietf-tls-mldsa-06 (IANA-registered, Recommended: N; not yet an RFC): CertificateVerify is a pure ML-DSA-44 signature with an empty context, exactly 2420 bytes, and requires an ML-DSA-44 leaf key. ML-DSA-65 / ML-DSA-87 are not implemented.
 - Both roles offer `mldsa44` (ClientHello and CertificateRequest), sign with ML-DSA-44 keys (server and client certificates, SNI included) and verify the peer's signature. With no `signature_algorithms_cert` sent, the offer also covers ML-DSA-signed certificates.
@@ -57,10 +61,6 @@ The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker 
 - With all four ML-DSA scratch slots (per translation unit) busy, a handshake fails closed rather than waiting: signing sends `internal_error` and no CertificateVerify, verification sends `decrypt_error` and marks nothing verified.
 - Without `FIO_MLDSA`, `FIO_TLS13_SIGNATURE_MLDSA44` is never offered, selected, signed or verified.
 - Native handshakes completed with OpenSSL in the tested configurations (OpenSSL 3.5.7 and 3.6.1, default provider; both directions, mutual authentication). This needs an OpenSSL provider with ML-DSA support.
-
-**Fix**: (`core`) 64-bit carry math (`fio_math_addc64`, `fio_math_subc64`, `fio_math_mulc64`) now uses `<intrin.h>` intrinsics on MSVC x64. The portable fallbacks are miscompiled by MSVC >= 19.51 at `/O1` / `/O2` (an inlined `fio_math_mulc64` with a constant operand), which broke P-384 (and other carry-math users) in Windows release builds.
-
-**Fix**: (`io`) CTRL+C no longer force-exits workers or logs "abnormal worker exit detected". Each worker got the terminal's SIGINT and then the root process's SIGTERM, and it treated the second signal as an emergency stop. Stop signals within 100ms of the first now count as one request; later ones still force an exit.
 
 ### 0.8.5 - 2026-11-07
 
