@@ -419,10 +419,9 @@ FIO_SFUNC void fio__http_controller_on_destroyed(fio_http_s *h) {
     fio_http_write_args_s args = {.finish = 1}; /* never sets upgrade flag */
     fio_http_write FIO_NOOP(h, args);
   }
-  fio___http_connection_s *c = (fio___http_connection_s *)fio_http_cdata(h);
-  if (c->state.http.buf.buf)
-    FIO_STRING_FREE2(c->state.http.buf);
-  c->state.http.buf = FIO_STR_INFO0;
+  /* `h` finished (see above), which sent or released its pending output. The
+   * connection's `state` may already belong to the next request, possibly in
+   * another thread: never access it here. */
   fio_io_defer(fio___http_controller_on_destroyed_task,
                fio_http_cdata(h),
                NULL);

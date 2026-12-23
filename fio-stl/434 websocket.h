@@ -87,7 +87,6 @@ FIO_SFUNC void fio___http_perform_user_upgrade_callback_websocket(void *cb_,
   } cb = {.ptr = cb_};
   fio_http_s *h = (fio_http_s *)h_;
   fio___http_connection_s *c = (fio___http_connection_s *)fio_http_cdata(h);
-  struct fio___http_connection_http_s old = c->state.http;
   if (!FIO_LIKELY(fio_io_is_open(c->io)) || cb.fn(h))
     goto refuse_upgrade;
   if (c->h) /* request after WebSocket Upgrade? an attack vector? */
@@ -160,9 +159,9 @@ FIO_SFUNC void fio___http_perform_user_upgrade_callback_websocket(void *cb_,
   return;
 
 refuse_upgrade:
-  c->state.http = old;
-  if (fio_http_send_error_response(h, 403))
-    fio_io_free(c->io);
+  /* ignored if the callback already responded. Either way, finishing `h` (now
+   * or when freed) releases the completion-time IO reference. */
+  fio_http_send_error_response(h, 403);
   fio_http_free(h);
 }
 

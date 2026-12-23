@@ -817,7 +817,7 @@ _Symbol type:_ `macro`
 #### `FIO_VERSION_PATCH`
 
 ```c
-#define FIO_VERSION_PATCH 6
+#define FIO_VERSION_PATCH 7
 ```
 
 PATCH version: Bug fixes, minor features may be added.
@@ -29004,7 +29004,7 @@ int fio_p384_public_key(uint8_t public_key[97], const uint8_t secret_key[48])
 
 Derives the P-384 public key for an existing secret key (`Q = d * G`).
 
-Uses the constant-time scalar multiplication ladder.
+Uses constant-time base point multiplication.
 
 **Parameters:**
 - `public_key` - Output: 97-byte uncompressed public key (0x04 || x || y)

@@ -35,7 +35,7 @@ supports macros that will help detect and validate it's version.
 /** MINOR version: Deprecation, or significant features added. May break ABI. */
 #define FIO_VERSION_MINOR 8
 /** PATCH version: Bug fixes, minor features may be added. */
-#define FIO_VERSION_PATCH 6
+#define FIO_VERSION_PATCH 7
 /** Build version: optional build info (string), i.e. "beta.02" */
 /* #define FIO_VERSION_BUILD */
 
@@ -187,7 +187,6 @@ Compiler Helpers - Deprecation, Alignment, Inlining, Memory Barriers
 #define FIO_ALIGN(bytes) __attribute__((aligned(bytes)))
 #elif defined(__INTEL_COMPILER) || defined(_MSC_VER)
 /** Sets alignment is supported by compiler. */
-// #define FIO_ALIGN(bytes)
 #define FIO_ALIGN(bytes) __declspec(align(bytes))
 #else
 /** Sets alignment is supported by compiler. */
@@ -819,7 +818,9 @@ Sleep / Thread Scheduling Macros
     SleepEx(((nano_sec) / 1000000) ? (DWORD)((nano_sec) / 1000000) : 1,        \
             FALSE);                                                            \
   } while (0)
-// https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep
+/*
+https://docs.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep
+*/
 
 #elif FIO_OS_POSIX
 /** Calls nanonsleep with the requested nano-second count. */
@@ -884,7 +885,7 @@ Copyright and License: see header file (000 copyright.h) or top of file
 #define fio_atomic_store(p_obj, value)                                         \
   __atomic_store_n((p_obj), (value), __ATOMIC_RELEASE)
 
-// clang-format off
+/* clang-format off */
 
 /** An atomic compare and exchange operation, returns true if an exchange occurred. `p_expected` MAY be overwritten with the existing value (system specific). */
 #define fio_atomic_compare_exchange_p(p_obj, p_expected, p_desired) __atomic_compare_exchange((p_obj), (p_expected), (p_desired), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
@@ -1122,7 +1123,7 @@ FIO_IFUNC int fio___atomic_cmpxchg64(int64_t volatile *p_obj,
 #error Required atomics not found (__STDC_NO_ATOMICS__) and older __sync_add_and_fetch is also missing.
 
 #endif /* Atomic Implementation Selector */
-// clang-format on
+/* clang-format on */
 
 /* *****************************************************************************
 Spin-Locks
@@ -1731,7 +1732,7 @@ Logging Primitives (no-op)
 /** Returns the Logging Level */
 #define FIO_LOG_LEVEL_GET() (0)
 
-// clang-format off
+/* clang-format off */
 #define FIO___LOG_PRINT_LEVEL(level, ...) do { if ((level) <= FIO_LOG_LEVEL_GET()) {FIO_LOG2STDERR(__VA_ARGS__);} } while (0)
 /** Writes a message to the log, including the file name and line number. */
 #define FIO_LOG_WRITE(...)    FIO_LOG2STDERR("(" FIO___FILE__ ":" FIO_MACRO2STR(__LINE__) "): " __VA_ARGS__)
@@ -1749,7 +1750,7 @@ Logging Primitives (no-op)
 #define FIO_LOG_DEBUG(...)    FIO___LOG_PRINT_LEVEL(FIO_LOG_LEVEL_DEBUG,"DEBUG:    (" FIO___FILE__ ":" FIO_MACRO2STR(__LINE__) ") " __VA_ARGS__)
 /** Writes a Debug message to the log. */
 #define FIO_LOG_DEBUG2(...)   FIO___LOG_PRINT_LEVEL(FIO_LOG_LEVEL_DEBUG, "DEBUG:    " __VA_ARGS__)
-// clang-format on
+/* clang-format on */
 
 #ifdef DEBUG
 /** Writes a Debug message to the log only if `DEBUG` was defined. */
@@ -2895,13 +2896,13 @@ Constant-Time Selectors
 
 /** Returns 1 if the expression is true (input isn't zero). */
 FIO_IFUNC FIO_CONST uintmax_t fio_ct_true(uintmax_t cond) {
-  // promise that the highest bit is set if any bits are set, than shift.
+  /* promise that the highest bit is set if any bits are set, than shift. */
   return ((cond | (0 - cond)) >> ((sizeof(cond) << 3) - 1));
 }
 
 /** Returns 1 if the expression is false (input is zero). */
 FIO_IFUNC FIO_CONST uintmax_t fio_ct_false(uintmax_t cond) {
-  // fio_ct_true returns only one bit, XOR will inverse that bit.
+  /* fio_ct_true returns only one bit, XOR will inverse that bit. */
   return fio_ct_true(cond) ^ 1;
 }
 
@@ -2909,7 +2910,7 @@ FIO_IFUNC FIO_CONST uintmax_t fio_ct_false(uintmax_t cond) {
 FIO_IFUNC FIO_CONST uintmax_t fio_ct_if_bool(uintmax_t cond,
                                              uintmax_t a,
                                              uintmax_t b) {
-  // b^(a^b) cancels b out. 0-1 => sets all bits.
+  /* b^(a^b) cancels b out. 0-1 => sets all bits. */
   return (b ^ (((uintmax_t)0ULL - (cond & 1)) & (a ^ b)));
 }
 
@@ -2917,7 +2918,7 @@ FIO_IFUNC FIO_CONST uintmax_t fio_ct_if_bool(uintmax_t cond,
 FIO_IFUNC FIO_CONST uintmax_t fio_ct_if(uintmax_t cond,
                                         uintmax_t a,
                                         uintmax_t b) {
-  // b^(a^b) cancels b out. 0-1 => sets all bits.
+  /* b^(a^b) cancels b out. 0-1 => sets all bits. */
   return fio_ct_if_bool(fio_ct_true(cond), a, b);
 }
 
@@ -2942,7 +2943,7 @@ FIO_IFUNC FIO_CONST intmax_t fio_ct_min(intmax_t a, intmax_t b) {
 
 /** Returns absolute value. */
 FIO_IFUNC FIO_CONST uintmax_t fio_ct_abs(intmax_t i_) {
-  // if b - a is negative, a > b, unless both / one are negative.
+  /* if b - a is negative, a > b, unless both / one are negative. */
   const uintmax_t i = (uintmax_t)i_;
   return fio_ct_if_bool((uintmax_t)(i >> ((sizeof(i) << 3) - 1)),
                         (uintmax_t)((uintmax_t)0 - i),
@@ -3862,7 +3863,7 @@ FIO_SFUNC bool fio___is_prime_maybe(uint64_t n, size_t tests) {
   uint64_t d = nm1;
   size_t r = fio_lsb_index_unsafe(d);
   d >>= r;
-  // fprintf(stderr, "n = %llu; r = %zu; d = %llu\n", n, r, d);
+  /* fprintf(stderr, "n = %llu; r = %zu; d = %llu\n", n, r, d); */
   /* loop until tests == 0, starting with base 2 */
   uint64_t a = 2;
   for (;;) {
@@ -3895,11 +3896,11 @@ FIO_SFUNC bool fio___is_prime_maybe(uint64_t n, size_t tests) {
  * */
 FIO_SFUNC bool fio_math_is_uprime(uint64_t n) {
   if (n < 2)
-    return 0; // 0 and 1 aren't prime
+    return 0; /* 0 and 1 aren't prime */
   if (n < 4)
-    return 1; // 2 and 3 are prime
+    return 1; /* 2 and 3 are prime */
   if (!(n & 1))
-    return 0; // even numbers other than 2 aren't primes
+    return 0; /* even numbers other than 2 aren't primes */
   if (n < (FIO_PRIME_TABLE_LIMIT))
     return fio___is_prime_table(n);
   return fio___is_prime_maybe(n, 10);
@@ -3922,7 +3923,7 @@ FIO_IFUNC bool fio_math_is_iprime(int64_t n) {
 /* MSVC x64 (no __int128 / GNU builtins): use intrinsics (<intrin.h> above).
  * The portable fallbacks are miscompiled by MSVC >= 19.51 at /O1 and /O2
  * (inlined fio_math_mulc64 with a constant operand). */
-#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) &&        \
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) &&          \
     defined(_M_X64) && !defined(_M_ARM64EC)
 #define FIO___MATH_MSVC_X64 1
 #else
@@ -4404,7 +4405,7 @@ FIO_IFUNC void fio___math_mul_1024(uint64_t *restrict dest,
 #endif
 }
 
-// clang-format off
+/* clang-format off */
 /**
  * Karatsuba multiplication threshold (in 64-bit words).
  *
@@ -4431,7 +4432,7 @@ FIO_IFUNC void fio___math_mul_1024(uint64_t *restrict dest,
  * Longer inputs use schoolbook multiplication (no scratch memory). */
 #define FIO___MATH_KARATSUBA_LIMIT 256
 #endif
-// clang-format on
+/* clang-format on */
 /**
  * Karatsuba multiplication for large multi-precision numbers.
  *

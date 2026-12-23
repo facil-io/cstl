@@ -1,5 +1,13 @@
 # Change Log
 
+### 0.8.7 - unreleased
+
+**Security**: (`http`) fixes a memory safety issue in HTTP handle cleanup that could affect server availability. All HTTP server users should upgrade (GHSA-hxcf-jgvh-vp93, reported by @MountainFlayer).
+
+**Fix**: (`http`) an `on_authenticate_websocket` / `on_authenticate_sse` callback that sends its own response and then denies the upgrade no longer disrupts the connection or its response.
+
+**Update**: (`p384`) faster key generation, public key derivation and signing, using a constant-time base point table (adds 6 KiB of constant data), and faster signature verification. ECDH still uses the constant-time ladder.
+
 ### 0.8.6 - 2026-12-23
 
 **BREAK**: (`core`) `fio_lock_i` is now a word-sized lock (`volatile size_t`, was `unsigned char`), so structs embedding a lock grow and change layout. `fio_trylock` and `fio_unlock` now return `bool` (`fio_unlock` returns non-zero if the lock wasn't held).

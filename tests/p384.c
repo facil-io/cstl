@@ -1023,6 +1023,189 @@ FIO_SFUNC void FIO_NAME_TEST(stl, p384_ladder)(void) {
 }
 
 /* *****************************************************************************
+Base point comb, squaring, inversions and double scalar multiplication
+***************************************************************************** */
+
+FIO_SFUNC void FIO_NAME_TEST(stl, p384_base_comb)(void) {
+  fio___p384_point_affine_s g, a;
+  fio___p384_point_jacobian_s r, e;
+  fio___p384_fe_copy(g.x, FIO___P384_GX);
+  fio___p384_fe_copy(g.y, FIO___P384_GY);
+
+  /* every table entry, rebuilt by double-and-add from G */
+  for (size_t j = 0; j < 2; ++j) {
+    fio___p384_point_affine_s tooth[6];
+    for (size_t i = 0; i < 6; ++i) {
+      fio___p384_scalar_s k = {0};
+      const size_t bit = ((j * 6) + i) * 32;
+      k[bit >> 6] = 1ULL << (bit & 63);
+      fio___p384_point_mul_vartime(&r, k, &g);
+      fio___p384_point_to_affine(tooth + i, &r);
+    }
+    for (size_t m = 0; m < 32; ++m) {
+      fio___p384_point_to_jacobian(&r, tooth + 5);
+      for (size_t i = 0; i < 5; ++i) {
+        a = tooth[i];
+        if (!((m >> i) & 1))
+          fio___p384_fe_neg(a.y, a.y);
+        fio___p384_point_add_mixed(&r, &r, &a);
+      }
+      fio___p384_point_to_affine(&a, &r);
+      FIO_ASSERT(!FIO_MEMCMP(&a, &FIO___P384_G_COMB[j][m], sizeof(a)),
+                 "P-384 comb table entry [%zu][%zu] is wrong",
+                 j,
+                 m);
+    }
+  }
+
+  /* k * G: edge scalars, single bits, runs of ones, random */
+  for (size_t i = 0; i < 1500; ++i) {
+    fio___p384_scalar_s k = {0};
+    if (i < 8) {
+      k[0] = i; /* includes 0 */
+    } else if (i < 16) { /* n - 7 ... n */
+      FIO_MEMCPY(k, FIO___P384_N, 48);
+      k[0] -= i - 8;
+    } else if (i < 400) {
+      k[(i - 16) >> 6] = 1ULL << ((i - 16) & 63);
+    } else if (i < 784) { /* 2^b - 1 */
+      for (size_t b = 0; b < i - 400; ++b)
+        k[b >> 6] |= 1ULL << (b & 63);
+    } else {
+      fio_rand_bytes(k, sizeof(k));
+      if (fio___p384_scalar_gte_n(k))
+        k[5] >>= 1;
+    }
+    fio___p384_point_mul_base(&r, k);
+    fio___p384_point_mul_vartime(&e, k, &g);
+    FIO_ASSERT(!fio___p384_test_point_cmp(&r, &e),
+               "P-384 comb != variable-time mul (case %zu)",
+               i);
+  }
+
+  /* complete formulas: generic, equal, opposite and infinity operands */
+  for (size_t i = 0; i < 64; ++i) {
+    fio___p384_scalar_s k = {i + 2};
+    fio___p384_point_homogeneous_s h;
+    fio___p384_point_affine_s q;
+    fio___p384_fe_s z;
+    fio___p384_point_mul_vartime(&r, k, &g);
+    fio___p384_point_to_affine(&a, &r);
+    q = (i & 3) ? a : g;
+    if ((i & 3) == 2)
+      fio___p384_fe_neg(q.y, q.y);
+    fio_rand_bytes(z, sizeof(z));
+    z[5] >>= 1;
+    z[0] |= 1;
+    fio___p384_fe_mul(h.x, a.x, z);
+    fio___p384_fe_mul(h.y, a.y, z);
+    fio___p384_fe_copy(h.z, z);
+    if ((i & 3) == 3) {
+      fio___p384_fe_zero(h.x);
+      fio___p384_fe_zero(h.z);
+      fio___p384_point_set_infinity(&r);
+    }
+    for (size_t dbl = 0; dbl < 2; ++dbl) {
+      fio___p384_point_homogeneous_s o;
+      fio___p384_point_jacobian_s oj;
+      if (dbl) {
+        fio___p384_point_double_complete(&o, &h);
+        fio___p384_point_double(&e, &r);
+      } else {
+        fio___p384_point_add_mixed_complete(&o, &h, &q);
+        fio___p384_point_add_mixed(&e, &r, &q);
+      }
+      fio___p384_fe_mul(oj.x, o.x, o.z);
+      fio___p384_fe_sqr(oj.y, o.z);
+      fio___p384_fe_mul(oj.y, oj.y, o.y);
+      fio___p384_fe_copy(oj.z, o.z);
+      FIO_ASSERT(!fio___p384_test_point_cmp(&oj, &e),
+                 "P-384 complete formula mismatch (case %zu, double %zu)",
+                 i,
+                 dbl);
+    }
+  }
+}
+
+FIO_SFUNC void FIO_NAME_TEST(stl, p384_mul2)(void) {
+  fio___p384_point_affine_s g;
+  fio___p384_fe_copy(g.x, FIO___P384_GX);
+  fio___p384_fe_copy(g.y, FIO___P384_GY);
+  for (size_t i = 0; i < 1024; ++i) {
+    fio___p384_scalar_s u[2], qk = {0};
+    fio___p384_point_affine_s q, b;
+    fio___p384_point_jacobian_s r, e, t;
+    /* Q = +/- G, 2G, 3G or random: forces equal / opposite additions */
+    if ((i & 7) < 3)
+      qk[0] = (i & 7) + 1;
+    else
+      fio_rand_bytes(qk, 40);
+    fio___p384_point_mul_vartime(&t, qk, &g);
+    fio___p384_point_to_affine(&q, &t);
+    if ((i & 15) > 7)
+      fio___p384_fe_neg(q.y, q.y);
+    for (size_t j = 0; j < 2; ++j) {
+      const size_t kind = (i >> (4 + (j * 3))) & 7;
+      fio_rand_bytes(u[j], 48);
+      if (fio___p384_scalar_gte_n(u[j]))
+        u[j][5] >>= 1;
+      if (kind < 3) { /* 0, 1, 2 */
+        FIO_MEMSET(u[j], 0, 48);
+        u[j][0] = kind;
+      } else if (kind < 5) { /* n - 1, n - 2 */
+        FIO_MEMCPY(u[j], FIO___P384_N, 48);
+        u[j][0] -= kind - 2;
+      }
+    }
+    fio___p384_point_mul2(&r, u[0], u[1], &q);
+    fio___p384_point_mul_vartime(&e, u[0], &g);
+    fio___p384_point_mul_vartime(&t, u[1], &q);
+    if (!fio___p384_point_is_infinity(&t)) {
+      fio___p384_point_to_affine(&b, &t);
+      fio___p384_point_add_mixed(&e, &e, &b);
+    }
+    FIO_ASSERT(!fio___p384_test_point_cmp(&r, &e),
+               "P-384 u1*G + u2*Q mismatch (case %zu)",
+               i);
+  }
+}
+
+FIO_SFUNC void FIO_NAME_TEST(stl, p384_sqr_inv)(void) {
+  const fio___p384_fe_s zero = {0};
+  for (size_t i = 0; i < 4096; ++i) {
+    fio___p384_fe_s a, s, m;
+    if (i < 4) { /* p - 1, p - 2, ... */
+      fio___p384_fe_copy(a, FIO___P384_P);
+      a[0] -= i + 1;
+    } else if (i < 68) { /* all-ones / zero limb patterns */
+      for (int l = 0; l < 6; ++l)
+        a[l] = (((i - 4) >> l) & 1) ? ~0ULL : 0;
+    } else {
+      fio_rand_bytes(a, sizeof(a));
+    }
+    fio___p384_fe_sqr(s, a);
+    fio___p384_fe_mul(m, a, a);
+    FIO_ASSERT(!fio___p384_fe_eq(s, m), "P-384 sqr != mul (case %zu)", i);
+    if (i >= 512)
+      continue;
+    fio___p384_fe_add(a, a, zero); /* a < p */
+    const uint64_t one = !fio___p384_fe_is_zero(a);
+    fio___p384_fe_inv(s, a);
+    fio___p384_fe_mul(m, s, a);
+    FIO_ASSERT(m[0] == one && !(m[1] | m[2] | m[3] | m[4] | m[5]),
+               "P-384 field inversion failed (case %zu)",
+               i);
+    if (fio___p384_scalar_gte_n(a))
+      continue;
+    fio___p384_scalar_inv(s, a);
+    fio___p384_scalar_mul(m, s, a);
+    FIO_ASSERT(m[0] == one && !(m[1] | m[2] | m[3] | m[4] | m[5]),
+               "P-384 scalar inversion failed (case %zu)",
+               i);
+  }
+}
+
+/* *****************************************************************************
 P-384 Public Key Derivation (known vectors)
 ***************************************************************************** */
 
@@ -1766,6 +1949,9 @@ int main(void) {
   FIO_NAME_TEST(stl, p384_compressed_verify)();
   FIO_NAME_TEST(stl, p384_ct_arith)();
   FIO_NAME_TEST(stl, p384_ladder)();
+  FIO_NAME_TEST(stl, p384_base_comb)();
+  FIO_NAME_TEST(stl, p384_mul2)();
+  FIO_NAME_TEST(stl, p384_sqr_inv)();
   FIO_NAME_TEST(stl, p384_public_key)();
   FIO_NAME_TEST(stl, p384_sign)();
   FIO_NAME_TEST(stl, p384_sign_raw)();

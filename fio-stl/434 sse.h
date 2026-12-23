@@ -35,8 +35,9 @@ FIO_SFUNC void fio___http_perform_user_upgrade_callback_sse(void *cb_,
   return;
 
 refuse_upgrade:
-  if (fio_http_send_error_response(h, 403))
-    fio_io_free(c->io);
+  /* ignored if the callback already responded. Either way, finishing `h` (now
+   * or when freed) releases the completion-time IO reference. */
+  fio_http_send_error_response(h, 403);
   fio_http_free(h);
 }
 

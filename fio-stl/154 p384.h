@@ -27,8 +27,9 @@ This module provides ECDSA signature verification and signing, key generation,
 and ECDH shared-secret derivation for the P-384 curve, including TLS 1.3
 certificate chain validation and P-384 certificate keys.
 
-Secret scalars (private keys, nonces) only reach the constant-time Montgomery
-ladder and the branch-free field / scalar arithmetic; verification keeps a
+Secret scalars (private keys, nonces) only reach the constant-time base point
+comb (key derivation, signing), the constant-time Montgomery ladder (ECDH) and
+the branch-free field and scalar arithmetic; verification keeps a
 faster variable-time path (public data only).
 
 P-384 curve parameters (NIST FIPS 186-4):
@@ -117,7 +118,7 @@ SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
 /**
  * Derives the P-384 public key for an existing secret key (`Q = d * G`).
  *
- * Uses the constant-time scalar multiplication ladder.
+ * Uses constant-time base point multiplication.
  *
  * @param public_key Output: 97-byte uncompressed public key (0x04 || x || y)
  * @param secret_key 48-byte secret key (scalar, big-endian), in [1, n-1]
@@ -545,56 +546,102 @@ FIO_SFUNC void fio___p384_fe_mul(fio___p384_fe_s r,
   fio___p384_fe_reduce(r, t);
 }
 
-/** Field squaring: r = a^2 mod p */
+/** Field squaring: r = a^2 mod p (fixed work, each cross product once) */
 FIO_SFUNC void fio___p384_fe_sqr(fio___p384_fe_s r, const fio___p384_fe_s a) {
-  fio___p384_fe_mul(r, a, a);
+  uint64_t t[12] = {0};
+  uint64_t c = 0;
+
+  /* Cross products a[i] * a[j], i < j */
+  for (int i = 0; i < 5; ++i) {
+    uint64_t carry = 0;
+    for (int j = i + 1; j < 6; ++j) {
+      uint64_t hi;
+      uint64_t lo = fio_math_mulc64(a[i], a[j], &hi);
+      uint64_t c1 = 0, c2 = 0;
+      t[i + j] = fio_math_addc64(t[i + j], lo, 0, &c1);
+      t[i + j] = fio_math_addc64(t[i + j], carry, 0, &c2);
+      carry = hi + c1 + c2;
+    }
+    t[i + 6] = carry;
+  }
+  /* Double them */
+  for (int i = 11; i > 0; --i)
+    t[i] = (t[i] << 1) | (t[i - 1] >> 63);
+  /* Add the squares a[i]^2 */
+  for (int i = 0; i < 6; ++i) {
+    uint64_t hi;
+    uint64_t lo = fio_math_mulc64(a[i], a[i], &hi);
+    t[2 * i] = fio_math_addc64(t[2 * i], lo, c, &c);
+    t[2 * i + 1] = fio_math_addc64(t[2 * i + 1], hi, c, &c);
+  }
+
+  fio___p384_fe_reduce(r, t);
+}
+
+/** Repeated squaring: r = a^(2^count) mod p. `count` is public, non-zero. */
+FIO_IFUNC void fio___p384_fe_sqr_n(fio___p384_fe_s r,
+                                   const fio___p384_fe_s a,
+                                   size_t count) {
+  fio___p384_fe_sqr(r, a);
+  while (--count)
+    fio___p384_fe_sqr(r, r);
 }
 
 /**
- * Field inversion: r = a^(-1) mod p using Fermat's little theorem.
- * a^(-1) = a^(p-2) mod p
+ * Shared prefix of the inversion and square root exponents, whose top 288 bits
+ * are 255 ones, a zero and 32 ones. Fixed addition chain.
  *
- * p-2 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE
- *       FFFFFFFF0000000000000000FFFFFFFD
+ * Sets r = a^(2^288 - 2^32 - 1) and x30 = a^(2^30 - 1). No aliasing.
+ */
+FIO_SFUNC void fio___p384_fe_pow_prefix(fio___p384_fe_s r,
+                                        fio___p384_fe_s x30,
+                                        const fio___p384_fe_s a) {
+  fio___p384_fe_s x2, x3, x15, t; /* xN = a^(2^N - 1) */
+  fio___p384_fe_sqr(t, a);
+  fio___p384_fe_mul(x2, t, a);
+  fio___p384_fe_sqr(t, x2);
+  fio___p384_fe_mul(x3, t, a);
+  fio___p384_fe_sqr_n(t, x3, 3);
+  fio___p384_fe_mul(r, t, x3); /* x6 */
+  fio___p384_fe_sqr_n(t, r, 6);
+  fio___p384_fe_mul(r, t, r); /* x12 */
+  fio___p384_fe_sqr_n(t, r, 3);
+  fio___p384_fe_mul(x15, t, x3);
+  fio___p384_fe_sqr_n(t, x15, 15);
+  fio___p384_fe_mul(x30, t, x15);
+  fio___p384_fe_copy(r, x30);
+  for (size_t ones = 30; ones < 240; ones <<= 1) { /* x60, x120, x240 */
+    fio___p384_fe_sqr_n(t, r, ones);
+    fio___p384_fe_mul(r, t, r);
+  }
+  fio___p384_fe_sqr_n(t, r, 15);
+  fio___p384_fe_mul(r, t, x15); /* x255 */
+  fio___p384_fe_sqr_n(t, x30, 2);
+  fio___p384_fe_mul(x2, t, x2); /* x32 */
+  fio___p384_fe_sqr_n(t, r, 33);
+  fio___p384_fe_mul(r, t, x2);
+
+  fio_secure_zero(x2, sizeof(x2));
+  fio_secure_zero(x3, sizeof(x3));
+  fio_secure_zero(x15, sizeof(x15));
+  fio_secure_zero(t, sizeof(t));
+}
+
+/**
+ * Field inversion: r = a^(p-2) mod p (Fermat), zero for a = 0.
  *
- * We use a simple square-and-multiply algorithm for correctness.
+ * Fixed addition chain: the operation sequence never depends on `a`.
+ * p - 2 is 255 ones, a zero, 32 ones, 64 zeros, 30 ones, a zero and a one.
  */
 FIO_SFUNC void fio___p384_fe_inv(fio___p384_fe_s r, const fio___p384_fe_s a) {
-  /* p - 2 in little-endian 64-bit limbs */
-  static const uint64_t pm2[6] = {
-      0x00000000FFFFFFFDULL, /* pm2[0] */
-      0xFFFFFFFF00000000ULL, /* pm2[1] */
-      0xFFFFFFFFFFFFFFFEULL, /* pm2[2] */
-      0xFFFFFFFFFFFFFFFFULL, /* pm2[3] */
-      0xFFFFFFFFFFFFFFFFULL, /* pm2[4] */
-      0xFFFFFFFFFFFFFFFFULL, /* pm2[5] */
-  };
-
-  fio___p384_fe_s base, result, tmp;
-
-  /* Initialize result = 1 */
-  fio___p384_fe_one(result);
-
-  /* Copy input to base */
-  fio___p384_fe_copy(base, a);
-
-  /* Square-and-multiply from LSB to MSB */
-  for (int i = 0; i < 6; ++i) {
-    uint64_t bits = pm2[i];
-    for (int j = 0; j < 64; ++j) {
-      if (bits & 1) {
-        /* result = result * base */
-        fio___p384_fe_mul(tmp, result, base);
-        fio___p384_fe_copy(result, tmp);
-      }
-      /* base = base^2 */
-      fio___p384_fe_sqr(tmp, base);
-      fio___p384_fe_copy(base, tmp);
-      bits >>= 1;
-    }
-  }
-
-  fio___p384_fe_copy(r, result);
+  fio___p384_fe_s x30, t;
+  fio___p384_fe_pow_prefix(t, x30, a);
+  fio___p384_fe_sqr_n(t, t, 94);
+  fio___p384_fe_mul(t, t, x30);
+  fio___p384_fe_sqr_n(t, t, 2);
+  fio___p384_fe_mul(r, t, a);
+  fio_secure_zero(x30, sizeof(x30));
+  fio_secure_zero(t, sizeof(t));
 }
 
 /* *****************************************************************************
@@ -754,71 +801,53 @@ FIO_SFUNC void fio___p384_scalar_mul(fio___p384_scalar_s r,
 }
 
 /**
- * Scalar inversion: r = a^(-1) mod n using Fermat's little theorem.
- * a^(-1) = a^(n-2) mod n
+ * Scalar inversion: r = a^(n-2) mod n (Fermat).
+ *
+ * Fixed 4-bit windows over the public exponent n - 2: the operation sequence
+ * and the table indexes never depend on `a` (may be a secret nonce).
  */
 FIO_SFUNC void fio___p384_scalar_inv(fio___p384_scalar_s r,
                                      const fio___p384_scalar_s a) {
-  /* n-2 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF
-   *       581A0DB248B0A77AECEC196ACCC52971 */
-  fio___p384_scalar_s t, tmp;
-
-  /* Start with a */
-  fio___p384_scalar_s base;
-  base[0] = a[0];
-  base[1] = a[1];
-  base[2] = a[2];
-  base[3] = a[3];
-  base[4] = a[4];
-  base[5] = a[5];
-
-  /* Initialize result to 1 */
-  t[0] = 1;
-  t[1] = 0;
-  t[2] = 0;
-  t[3] = 0;
-  t[4] = 0;
-  t[5] = 0;
-
-  /* Process each bit of n-2 from LSB to MSB */
-  static const uint64_t nm2[6] = {
-      0xECEC196ACCC52971ULL, /* (n-2)[0] */
-      0x581A0DB248B0A77AULL, /* (n-2)[1] */
-      0xC7634D81F4372DDFULL, /* (n-2)[2] */
-      0xFFFFFFFFFFFFFFFFULL, /* (n-2)[3] */
-      0xFFFFFFFFFFFFFFFFULL, /* (n-2)[4] */
-      0xFFFFFFFFFFFFFFFFULL, /* (n-2)[5] */
+  /* the low half of n - 2 (the high 192 bits are all ones) */
+  static const uint64_t nm2[3] = {
+      0xECEC196ACCC52971ULL,
+      0x581A0DB248B0A77AULL,
+      0xC7634D81F4372DDFULL,
   };
+  fio___p384_scalar_s pow[16]; /* pow[i] = a^i, pow[0] is unused */
+  fio___p384_scalar_s t, x64;
 
-  for (int i = 0; i < 6; ++i) {
-    uint64_t bits = nm2[i];
-    for (int j = 0; j < 64; ++j) {
-      if (bits & 1) {
-        fio___p384_scalar_mul(tmp, t, base);
-        t[0] = tmp[0];
-        t[1] = tmp[1];
-        t[2] = tmp[2];
-        t[3] = tmp[3];
-        t[4] = tmp[4];
-        t[5] = tmp[5];
-      }
-      fio___p384_scalar_mul(tmp, base, base);
-      base[0] = tmp[0];
-      base[1] = tmp[1];
-      base[2] = tmp[2];
-      base[3] = tmp[3];
-      base[4] = tmp[4];
-      base[5] = tmp[5];
-      bits >>= 1;
-    }
+  FIO_MEMCPY(pow[1], a, sizeof(pow[1]));
+  for (size_t i = 2; i < 16; ++i)
+    fio___p384_scalar_mul(pow[i], pow[i - 1], pow[1]);
+
+  /* t = a^(2^64 - 1), then a^(2^192 - 1) */
+  FIO_MEMCPY(t, pow[15], sizeof(t));
+  for (size_t ones = 4; ones < 64; ones <<= 1) {
+    FIO_MEMCPY(x64, t, sizeof(t));
+    for (size_t i = 0; i < ones; ++i)
+      fio___p384_scalar_mul(t, t, t);
+    fio___p384_scalar_mul(t, t, x64);
+  }
+  FIO_MEMCPY(x64, t, sizeof(t));
+  for (size_t round = 0; round < 2; ++round) {
+    for (size_t i = 0; i < 64; ++i)
+      fio___p384_scalar_mul(t, t, t);
+    fio___p384_scalar_mul(t, t, x64);
   }
 
-  r[0] = t[0];
-  r[1] = t[1];
-  r[2] = t[2];
-  r[3] = t[3];
-  r[4] = t[4];
-  r[5] = t[5];
+  for (size_t i = 48; i--;) {
+    const size_t digit = (size_t)(nm2[i >> 4] >> ((i & 15) << 2)) & 15;
+    for (size_t j = 0; j < 4; ++j)
+      fio___p384_scalar_mul(t, t, t);
+    if (digit) /* public exponent */
+      fio___p384_scalar_mul(t, t, pow[digit]);
+  }
+  FIO_MEMCPY(r, t, sizeof(t));
+
+  fio_secure_zero(pow, sizeof(pow));
+  fio_secure_zero(t, sizeof(t));
+  fio_secure_zero(x64, sizeof(x64));
 }
 
 /* *****************************************************************************
@@ -1248,60 +1277,601 @@ FIO_SFUNC void fio___p384_point_mul_vartime(
   }
 }
 
+/* *****************************************************************************
+Constant-Time Base Point Multiplication (signed comb, complete formulas)
+***************************************************************************** */
+
+/** Point in homogeneous coordinates (x = X/Z, y = Y/Z), infinity is (0:Y:0) */
+typedef struct {
+  fio___p384_fe_s x;
+  fio___p384_fe_s y;
+  fio___p384_fe_s z;
+} fio___p384_point_homogeneous_s;
+
+/**
+ * Multiples of the base point:
+ * [j][m] = 2^(192j) * (2^160 + sum(i < 5, (bit i of m ? 1 : -1) * 2^(32i))) * G
+ */
+static const fio___p384_point_affine_s FIO___P384_G_COMB[2][32] = {
+    {
+        {{0x5723A1D859E857A1ULL, 0x785FBAA4A4A5E979ULL, 0x79932AA88F61F6E1ULL,
+          0x1643498866B385F0ULL, 0xFD10F657EF8B111EULL, 0x25D49DB940BF0D41ULL},
+         {0xD2A32DDBA7757A32ULL, 0x8896E7BCE6B2EB96ULL, 0xFB630DD4C14A2356ULL,
+          0xE2D05DA40A51BBF3ULL, 0x686033FFCE304284ULL, 0xA564F121AB6D6CF0ULL}},
+        {{0xDBCAD06E378489ABULL, 0x7DDDCCEF8723C770ULL, 0xDBA68EFFDF6CB3C9ULL,
+          0x599361B34B7AD998ULL, 0x7D2190119D958BC6ULL, 0xEA60DAC17D6F34CDULL},
+         {0x12749DDA39EA0F39ULL, 0x7935ABE2DB5BE163ULL, 0x0689E11BC89023C3ULL,
+          0x26D085D06AC5378EULL, 0x85ADE7658243BB5CULL, 0x74036354EF61E9A7ULL}},
+        {{0xFA17AB0DA771AF80ULL, 0x1E1948880A75AF97ULL, 0x46BC738330BD6165ULL,
+          0xF0A378CD132F31CDULL, 0x8F8FDEC85D66AC85ULL, 0x5339DE6977AE8582ULL},
+         {0x8927C3EBB4E3C7ECULL, 0x0E5631C90C1D6FE0ULL, 0x47119A824EACDFB5ULL,
+          0xBD6022A6252F67F8ULL, 0xD3245A80E762F543ULL, 0x5B45C2C200D07438ULL}},
+        {{0xC13BA2DF1F54CED8ULL, 0x3D11B6519847D72CULL, 0x37E18DB104AEB178ULL,
+          0x4FC856D9F298E50CULL, 0x9E9F2F77C840F992ULL, 0x8DAF338B0A9E5BD0ULL},
+         {0x5DD61A5A48586B21ULL, 0xDA75C616D6DDCA33ULL, 0x1003864CB970CDF1ULL,
+          0x843FD3F39F32D976ULL, 0x1E40D71CD2B3A06BULL, 0xD78C706824271C36ULL}},
+        {{0x6B9BCBCA20583802ULL, 0x26340B1971B97F6CULL, 0xB41CC1B3582E8C31ULL,
+          0x1C9BBE4B6D665097ULL, 0x13C7BD2AF4564D7CULL, 0x3108E8670873EA7CULL},
+         {0xAFE165CB5E5A07BDULL, 0xE79BFBC3A9E1C766ULL, 0x6F726199718B28DCULL,
+          0x9849C3796E101323ULL, 0x6593C1AB24C03185ULL, 0xE9C7C9F7CA4AA5D7ULL}},
+        {{0x4FBFB2DB7E83C334ULL, 0xC5D6BA678361B3CEULL, 0xE8112733C7786B16ULL,
+          0x928BC71000AB9E87ULL, 0x26D976A9AA65EE0AULL, 0x4E54D4D4F58901BAULL},
+         {0xAE47206511FBC766ULL, 0xF5819F30DE8DFF4FULL, 0xEF8A88A7972396ABULL,
+          0xE36B292639597A68ULL, 0x5CB66304C6E69020ULL, 0xB37CE293F42AAF9CULL}},
+        {{0x288FA9011988D2E1ULL, 0x3B6BDDD16AF50D7DULL, 0xC6EBB9683FA6A765ULL,
+          0x21F18A02F91E1133ULL, 0x11808FE39A21B910ULL, 0xBEAB5CAB7A61AB41ULL},
+         {0x4CA1AEBBC6097B98ULL, 0xA44BD5DF80F646A2ULL, 0xEDD5C728608E5E6FULL,
+          0xDE61686E98919821ULL, 0xE35BB4D0FDC781A8ULL, 0x70219682BE9EF618ULL}},
+        {{0x14BF80CCF967E066ULL, 0x99435EC3A44ACE83ULL, 0xC6CC845B8767121DULL,
+          0xDE51C1E1EBD1EEA9ULL, 0x09F31CE64352C5C3ULL, 0xD9AF0AF74ECC2D20ULL},
+         {0x2A74054A304F3386ULL, 0x6AFF19E7226E44B2ULL, 0x32C0EE5FFC8C5002ULL,
+          0x80D60D53E9F9CDF5ULL, 0x3955FFD320926FFDULL, 0x8FAECFE3A5F6C30FULL}},
+        {{0x0AA30070E58D1ADCULL, 0xE87389DB6E61762AULL, 0xE9305C7BED3401F3ULL,
+          0x4EDAB03763DA5863ULL, 0x380BDB298931BDEEULL, 0xF5C08107F1026475ULL},
+         {0x62DEED22DD6F502CULL, 0x9A993E8BEA289535ULL, 0x1153F9523910A66EULL,
+          0x429D32C84D0A0D92ULL, 0x84FBAD659781F5FFULL, 0x8C946DE44D1E63ACULL}},
+        {{0x2F98DB2868F5F31FULL, 0xB00367622E814A76ULL, 0xC42B0959DDD8A17BULL,
+          0x2EE320DA9B5B99D6ULL, 0x7055C9784E1C8A3BULL, 0x1122C09C6CC57935ULL},
+         {0x85DA8EA99BF0507AULL, 0x7C47BA87EDBC9A41ULL, 0x95FA28986380FC35ULL,
+          0xB8740D72FF1A604DULL, 0x8894ED078C76BF24ULL, 0x8EF1DA3059DCBCEAULL}},
+        {{0x547C668E142266AAULL, 0x9380F6F14BECC17AULL, 0xE6A1BCB0A7E02B2FULL,
+          0x882669EBF79EE6E0ULL, 0x971004DDEC0C0945ULL, 0x7BA748E90F822CDDULL},
+         {0x8C2CFF889E65B5AEULL, 0xEC4382FFD0D22130ULL, 0xDCE663BC0C336216ULL,
+          0xBF91A83D7E171B7DULL, 0x985DF0FFA0B59C7FULL, 0x8277946F085E6B61ULL}},
+        {{0x04030BB64B95479AULL, 0x6F4FA3D2BC7C2EBEULL, 0x5A4E11CC36DFDEBAULL,
+          0x15BD6A2D3CF58053ULL, 0x67017CC0454D4B90ULL, 0x026B4D5AD7E2E2CFULL},
+         {0x7499517D50B5D267ULL, 0x30E64562F3B829CBULL, 0x972E2CE250F19C32ULL,
+          0x1E2F4DB0B9683295ULL, 0x5480ABC144423775ULL, 0x2019A2646A0A99F9ULL}},
+        {{0x9DF6E59291FA00BDULL, 0x591692DBDCC970C4ULL, 0xAD9CD87DA18023FAULL,
+          0xBA7C97F4FBA40839ULL, 0x748C88EE4C405064ULL, 0x953908B781FA42ACULL},
+         {0x9B809737C0963D60ULL, 0x794E62234A5F989BULL, 0x948B8DFFC233A363ULL,
+          0x31604C8D6FD8499DULL, 0xAC8672003B2736F4ULL, 0xFE14912E4A5FCEC4ULL}},
+        {{0x10193D4701E37CAEULL, 0xAA122B7B50CF7A82ULL, 0x1716748F2A427A04ULL,
+          0xBB53B34A5766E0E3ULL, 0x14761BBCE6C6DB77ULL, 0x30F5974359759409ULL},
+         {0x788BDA66CE96D69DULL, 0xEFA09E2444C2AFE9ULL, 0x07FE74BB84D5FAFEULL,
+          0xEE560F57B608F080ULL, 0xAEC9DF6A485A2376ULL, 0x8B60DB08F5E9967AULL}},
+        {{0xD9E8C19F04532177ULL, 0x297CB66206B01DA5ULL, 0x7CB11DACB51F6E3EULL,
+          0x669BEA17B43E2C73ULL, 0xA68043ACE27ECFECULL, 0x31951D5A4A1B2302ULL},
+         {0x4EE133F2BCE8F56DULL, 0x3B2CFCC54C084DA1ULL, 0x78892595F2CAFAF1ULL,
+          0x415C1D01F802CC38ULL, 0xA92A8B1D852F39CDULL, 0x3B7176CF6EDB17C5ULL}},
+        {{0xBB2CCEC862535D7DULL, 0x6ADCFCC86F48B834ULL, 0xF9F5CEB3575CD5F3ULL,
+          0x1DE55C29CE639DCCULL, 0xA78006680B9E2C49ULL, 0x3B1B4ACAE1B13FAFULL},
+         {0x3E64BC72895CDEA9ULL, 0x7B9A3ED5CFFCABA1ULL, 0x036C465C794C2909ULL,
+          0xF210B8DC046E7AF9ULL, 0x01423CCC3E11EE3AULL, 0x9D07D1FE327A6CA6ULL}},
+        {{0xB644A53AC923E10BULL, 0x8302C8579953BCB9ULL, 0x318C4BCE68A87B73ULL,
+          0x4775D0FE35F0C934ULL, 0x61A9ABE91EF35121ULL, 0x877D3FEA60D9B0B1ULL},
+         {0xB56795E60F6DABC3ULL, 0xC5A54AA32B880EE5ULL, 0x41F438DEF26CE859ULL,
+          0x9F0A18CF7DD6FB09ULL, 0xC114F45162261491ULL, 0x0D5F19BD9C70BBB2ULL}},
+        {{0x751A0273300A64ADULL, 0x5912E36422423730ULL, 0xB0DF72E7A0D4AA6AULL,
+          0xF43AAD65E8BA8780ULL, 0xE6E71EA4A756B003ULL, 0x47E0C9D1FC3B5064ULL},
+         {0x53A627901BDEA823ULL, 0x5E90EC00B1038969ULL, 0xAAEF526F46E1E174ULL,
+          0x8D1E25FD08AB2D66ULL, 0x27D2E5AA41F94E58ULL, 0xC63BABD6255EB27BULL}},
+        {{0x0401D551C516948EULL, 0x4477118C18A0E13EULL, 0x218A4E26DB570C5AULL,
+          0xDA9800EB15FB10B7ULL, 0xC23D0716A93F2A18ULL, 0xD05456094F714B1AULL},
+         {0x1EA17DDCAA90CE12ULL, 0x592DF06F8C7ECD12ULL, 0x25E619EB89A53DD3ULL,
+          0xD5C4CE374282DEE3ULL, 0xF315CA997055F9B4ULL, 0x1B992C3C5ED37BC7ULL}},
+        {{0xC881C2BE1DD4FD74ULL, 0x995109F878B42370ULL, 0xB90632C2B5D0E4E3ULL,
+          0xB3DD5E1C24BF885EULL, 0x8EE2919EFCC39A38ULL, 0x9104E27E0AF2BA8AULL},
+         {0x27E2B33EF76F649CULL, 0x60E4E3894D179B81ULL, 0xA1152ED646B5256FULL,
+          0xFC971AE2268D0274ULL, 0x6DA61A6F08E9AAA3ULL, 0xB7AC0E71C62E6442ULL}},
+        {{0x3AA65029F5A1681FULL, 0xC6A96A67AA58C803ULL, 0xA334978BCC755968ULL,
+          0x5F4CDBE6027C407FULL, 0xAA89663BD8A7F5DBULL, 0x5E68A1332CE09662ULL},
+         {0x57E9AF9ADA2927EDULL, 0x2C050DBB11E6F596ULL, 0x86FB6AE386C5A9F8ULL,
+          0xED3767071BA2663EULL, 0xC10E707D23F8BEEDULL, 0x5911C9478AC5CF1FULL}},
+        {{0xD4D76100A95D6735ULL, 0xFB40EB9970A0BF52ULL, 0xA6F42D2925BED068ULL,
+          0x5B58E19C59DB2492ULL, 0xEC31463B07806DF8ULL, 0x6937E9BB33470A52ULL},
+         {0xA2D6B7FD44D18B24ULL, 0xE3FAD5242AA90125ULL, 0x2435D6A2F473FA58ULL,
+          0xF39AD212944200B8ULL, 0xCF452BBCECDF366DULL, 0x08C4D22153508DE4ULL}},
+        {{0x771A57CDB9749E98ULL, 0xDC21B21104885102ULL, 0xA93207037F966CC5ULL,
+          0x2351C0F5F3E0A1E0ULL, 0x6F7430858F62589BULL, 0xAA5A59DB69A89129ULL},
+         {0x35347590D3BB7675ULL, 0xDCAA914F492869C3ULL, 0x7E64FC59D24E4DA0ULL,
+          0x3627E7754376C7E6ULL, 0xCD08847228F0503EULL, 0x869A4327843A16F0ULL}},
+        {{0x3F4B0A010A9427BBULL, 0xE03F38AA16C62819ULL, 0x7223E7756766F5A0ULL,
+          0x2C60661937E614E5ULL, 0x5AC5D3368FA3ABBFULL, 0x93D4480476E085E0ULL},
+         {0x1590203DCDA8A80DULL, 0xC07DA4CF12E95816ULL, 0x86AA85167DB43874ULL,
+          0x6B103041DEEAE615ULL, 0x6D8B2019987A2EC5ULL, 0x5EFEEDF66CDCA436ULL}},
+        {{0x0B301990E1622633ULL, 0x122A09F95780A5F1ULL, 0x82857C13CE2449A5ULL,
+          0x58F67739FD1860E6ULL, 0xB187DA891E1B778DULL, 0x6BCAEA84EBBD4B61ULL},
+         {0x77DF2AA4C6DA64E5ULL, 0x97843C4D36BAF3CBULL, 0x6A8E76BF91080873ULL,
+          0x28188B08C631F4E5ULL, 0x49F04AF1DF52296CULL, 0x9F3C881E63A0AD41ULL}},
+        {{0x3D57C3E40E741CDCULL, 0x418DA246B3A1DC73ULL, 0x843B386A398ADFF4ULL,
+          0xC2BABCB2605128A8ULL, 0x36672D5D84628051ULL, 0x6665C0CAA48C5259ULL},
+         {0xE9E997F3AF5C91B4ULL, 0x5ED493E9023BC610ULL, 0x3AF7CD80918D4005ULL,
+          0x78F534E1BF77B80BULL, 0x24FA0467E703F945ULL, 0xBEACE9465275EEC8ULL}},
+        {{0x22C9EDE92534839EULL, 0x83B2CDA796E52682ULL, 0x66D27F4709AE353DULL,
+          0xE31E7ADB00E5724CULL, 0x612B14119530971DULL, 0x5060DFF3582A419FULL},
+         {0xDEE8047DC9D70203ULL, 0xEF2DDE1B5692DF91ULL, 0x3865ABB3FEB9C4EFULL,
+          0xD2B8CE631B75BE16ULL, 0x83C80293933714ADULL, 0x08B1F43A09C1EDBCULL}},
+        {{0xEFF488F4691E9B17ULL, 0x7D8BD82406CE062FULL, 0xE0F723B33BF38D70ULL,
+          0xCC86891571232801ULL, 0x3DFA64E0360AD461ULL, 0x1155F7B329538676ULL},
+         {0x8F7CDEEDA393E71CULL, 0x1F0F0FAD7C414369ULL, 0x78B9B382F4964E2EULL,
+          0xC76D58A8920792CBULL, 0x2DBB9D7B6E6E62A4ULL, 0x990BCCC5A7ED9369ULL}},
+        {{0x05D881A85EAC7F71ULL, 0xA03BAA768C69D1EFULL, 0xC7F0BB4E32659CB7ULL,
+          0xDD3919876E44EF5EULL, 0x7DF733A24CC7A6BBULL, 0x4398F7E548D37BD8ULL},
+         {0xC05082BEB6FA891AULL, 0xD1D0EC0B79880FCEULL, 0x89AD3465DBC39626ULL,
+          0xEF3B100E8953FEA9ULL, 0xF1212F65CB1881FEULL, 0x7035A728AB59E8F4ULL}},
+        {{0x2D3FE1F01752D1AEULL, 0x32B6B189538E05C9ULL, 0x1CF20ED9C8B764AEULL,
+          0xBD8852C3BBFE676DULL, 0xFFA5654712F87E07ULL, 0xD5B2A2241F55E850ULL},
+         {0xE40EF62DC4E95A1EULL, 0x327B835957041876ULL, 0xD2DBBDFA7982C23DULL,
+          0x8F5F787E0E25BA12ULL, 0xE505915AC8C1DE98ULL, 0xED4E09FB2D5C3B58ULL}},
+        {{0x5C7DDA6381874790ULL, 0x15ABA4C3016A6C10ULL, 0x15266DAE67051D1BULL,
+          0x22835AE2DE566B32ULL, 0xCF48A3EE2538C1B6ULL, 0xDFE391A13200B34EULL},
+         {0x317514BC2FA8D24CULL, 0x5986E2D43B0A2D12ULL, 0x69E643DDFC17307CULL,
+          0xBEE19427979B024DULL, 0x323569C2469B9957ULL, 0x199C59DE1B1C9921ULL}},
+        {{0x73119F1A9EEA3770ULL, 0x175581578214880AULL, 0xA7A1C32801894B68ULL,
+          0x74BB487AA80AB30AULL, 0x67364205EBB5B70FULL, 0x50362E4854C38132ULL},
+         {0x138E08842301C5B9ULL, 0x8428F474E8E9D33DULL, 0xADB264950FDCDD02ULL,
+          0x15337809EF67CB99ULL, 0x3536BF6FEF68B83AULL, 0xC9D50BBE80EC1CA1ULL}},
+    },
+    {
+        {{0x09BFE2078D613445ULL, 0x35856083E300AF07ULL, 0x766E655C9FEE3FCDULL,
+          0x8E640E3354FF1AC3ULL, 0x27D12B9B4320B562ULL, 0x25FF287120AA9A1AULL},
+         {0x1038C187DB46282CULL, 0x377EDEA6CCB7B00BULL, 0xEE47775B0BC50E40ULL,
+          0xA16AE029F6A0E753ULL, 0x2066E0C14602C954ULL, 0xDB220AA2AB056D8CULL}},
+        {{0xA29CA2C165CE9474ULL, 0x5C10A914861FC805ULL, 0x45D4FE3716D0D216ULL,
+          0xFAB81D37B41A2BA8ULL, 0x6A6934E3B88C1502ULL, 0xEFA2F6CBDAA1963DULL},
+         {0x4A4C52886A683601ULL, 0xC233FCE5874A0C8BULL, 0xC6D50F1F632A920CULL,
+          0xB4C7DC12C43761EDULL, 0x2A0F60D8083EA8F5ULL, 0x702FCBF8569C3AB0ULL}},
+        {{0xADAD5C4EB7333CBCULL, 0xA5A653374441624AULL, 0x1D757C041D116A1CULL,
+          0xC576036F6087ECD3ULL, 0x666374F0E8AC7DF8ULL, 0xF09E09E633480019ULL},
+         {0x09CE17383FF73AF4ULL, 0xE6064B1118558E70ULL, 0x41632DB3405CFA57ULL,
+          0x7FDB92B9426D8952ULL, 0x6CD43E48EF9CCDADULL, 0x7EA550793D7DF22CULL}},
+        {{0x27E91C0DD748F08EULL, 0xD4231BFE7D2F657BULL, 0x00BA09C683585722ULL,
+          0xE070B3755C20E671ULL, 0x083E49D4393BFEA6ULL, 0x8270920DA04CD33DULL},
+         {0x7EFB7320C239AE44ULL, 0x76C61F29D5D0C889ULL, 0x2DBB06E25055A844ULL,
+          0xEE4A882822DFDC0CULL, 0xF484B35B0D75E4CAULL, 0x8C0008FF803FC155ULL}},
+        {{0x554DAF4E621CC4BEULL, 0xC74CB662F1AB946EULL, 0x3D77255252065D6DULL,
+          0x3F302B29D6043D47ULL, 0x9BC0A394D577F5F6ULL, 0x4A365DCCF0147C3FULL},
+         {0x896B91177B1704F4ULL, 0x63143DFDC2CDB912ULL, 0x047171E632082AC0ULL,
+          0x6D6E1132F1E41474ULL, 0xCA673B537E817470ULL, 0x6944370869D1FC19ULL}},
+        {{0xD0D2E4B4F53B168FULL, 0xB234FB40E6D92C0AULL, 0xD4C14B96364A8E3EULL,
+          0x9017B40101A83F0CULL, 0xCB698EC0D5D9FC86ULL, 0xF45261841C83014BULL},
+         {0x755E23A351899B29ULL, 0x91DE74CED6F4306FULL, 0xF68EE3A0F84D404BULL,
+          0x302CC10DB110D5C2ULL, 0x4805E9828D2AD5A1ULL, 0xAAC324CB62C0C57FULL}},
+        {{0xCA69FBA1FCDF0676ULL, 0xFCB27029E346039AULL, 0xCD44BE94E5FFC86CULL,
+          0x9E19E6EAC1979D1FULL, 0xD17123D6060557C1ULL, 0xBC1E5E86AF334D7CULL},
+         {0xEB08071BB440BD5FULL, 0x3DBE5B26194DFD9CULL, 0x55204AD4A259974DULL,
+          0x0BE40AA0B488E403ULL, 0xBE7A6F7536208911ULL, 0xA67F4ADBA82C619CULL}},
+        {{0x1BD01683373B027CULL, 0xAC84842934AFC3D5ULL, 0x8AE8D8CEBFE5CF93ULL,
+          0xE65F9FF40751A4E0ULL, 0x8E6EBBF33C1DF8E4ULL, 0x0FEDDDF420A52D0BULL},
+         {0x8E33E3B8E5C7C6BFULL, 0x6BD7E94E7C4F2F10ULL, 0xBD0BF783FEB4F4A3ULL,
+          0x15AE135A4176A691ULL, 0xD2E13D58339EF7CCULL, 0xAE79274A32179E24ULL}},
+        {{0x0E1F9A5C56F4A3E3ULL, 0xA46D0124B480E2F5ULL, 0x564B9689EC02E51FULL,
+          0xAB430B52B051B32FULL, 0x62F34486869E8A8EULL, 0x8B3844DAB0DA8B4AULL},
+         {0xFA0D3969601688DEULL, 0x285B4AE1074A8E2DULL, 0x8C5454FF6ADDB1E0ULL,
+          0x298BC25709353FB4ULL, 0x9A1C462E77907EBEULL, 0xEF3EECDD1D70816BULL}},
+        {{0xE92896EEE6C59F61ULL, 0x0902231763012ECAULL, 0xF5568F82B9125204ULL,
+          0xDF412BCC41ED077FULL, 0xC0E3C7FF100AC2C6ULL, 0xF8FE99EB4F92BDC3ULL},
+         {0xC089CCACA32273A5ULL, 0x2786E274D482359AULL, 0x5DB4C781090F5FACULL,
+          0xAD778A2178625F96ULL, 0x381C79B4C36C159EULL, 0xA18096444B099DD5ULL}},
+        {{0xAF9ED37FFA1E659FULL, 0x17F904E52DA7CC42ULL, 0xF51F1F343DB3FD4FULL,
+          0xB5B760877446A2E9ULL, 0x6671EBAA02201547ULL, 0x7D44354886FD0ED0ULL},
+         {0xC92D2B8ABA7C7A7DULL, 0x255485FBBFEF8D3EULL, 0x33BAE4BE22392155ULL,
+          0x2439785C1788C3A1ULL, 0xA5C96619892D3141ULL, 0x46E6BD04C10C6E3FULL}},
+        {{0x75338732CA927EEDULL, 0xFBA5F9DE08EEB38EULL, 0xD86CAB3124065ED4ULL,
+          0x7F82C3836FFA9E3CULL, 0x39D85B4E7B78995BULL, 0x6FB92E4FDCC908F0ULL},
+         {0x627979644E31C68BULL, 0xE8C7BCEEFC98BAD3ULL, 0xCC7769CB75B35D5AULL,
+          0xB6880BF961FFDE5BULL, 0xE2B1D0BFF9E147A1ULL, 0xFBAFA320B8B685D2ULL}},
+        {{0x6F8C366CF3F71688ULL, 0x4CAD38F74EA7D072ULL, 0xC09B9855C5363A1DULL,
+          0xA29233E7434706BCULL, 0x4549FB250BD3B5FBULL, 0x8D6AA3B5305CC931ULL},
+         {0x1F7073781C110A10ULL, 0x7C1B6B54C65AEF96ULL, 0x28C2E869257BF9E7ULL,
+          0x892C2B4C0D1988F9ULL, 0x8B162D144E0F55BDULL, 0x69FA44ACD39AD4EFULL}},
+        {{0xE3A80231657FF611ULL, 0xFE166E58AFD67464ULL, 0x36877CB997840009ULL,
+          0x91EC1BD754904E61ULL, 0x49FE485A9A788037ULL, 0x5C6AAD215EF4535AULL},
+         {0xDBFCBD02541219FAULL, 0x8AD72ADD5C13D24BULL, 0x0F29D0F664D68CA6ULL,
+          0x6A8D8556617A045AULL, 0xA3DE59B95444D858ULL, 0x75376D00047CB9F7ULL}},
+        {{0x5008E4DBB2FC0534ULL, 0x536278F1C5975EEAULL, 0x0E150D84FFB9D3C3ULL,
+          0xDCF8114A0246D8CFULL, 0xAAFA9A6585E871E8ULL, 0x0456DF28A9D94423ULL},
+         {0xABC9A789C0F93710ULL, 0xE4131E1C8EFB1FD3ULL, 0xE4034F5006956E97ULL,
+          0x3F63FDD878F212C0ULL, 0xC94762E0C565032BULL, 0xFFE47B33B1C26016ULL}},
+        {{0xB14C0FE0AEB022B0ULL, 0xE05E027B3385BD28ULL, 0x74A9C5D15D09EF25ULL,
+          0xBDE8F0553FE5EDACULL, 0x2379A336E0636958ULL, 0xFD304262E4D12C9EULL},
+         {0x0DCD9514E629597BULL, 0x37E4E2B3EAFCB16DULL, 0xC65D3177D4EBC2E7ULL,
+          0x395D16F3951E5BADULL, 0x698A1B8AF59472ADULL, 0xB6CC60CB1023B21AULL}},
+        {{0xB8EE11F5D66C3F58ULL, 0x8D59C7865541A8EBULL, 0x03B3FB013E78EF6AULL,
+          0xD50A1C9808E9716EULL, 0x1E76BB2E68F2DDF9ULL, 0x93BE8AF25CCE8FE6ULL},
+         {0x7F0574D13B8A8405ULL, 0x056675646E5AD449ULL, 0x316BE64CA6289BE4ULL,
+          0xC3B5E48E6310F7D2ULL, 0x213AB441BA366904ULL, 0xEF5676E4785D7623ULL}},
+        {{0x8719B294FBCCE3FAULL, 0x1D349D242C33BFDCULL, 0x2C3A8F932B32D337ULL,
+          0x34CD6AABBB912A2DULL, 0x1F255D10ED8DB09DULL, 0x09DC22816A3FD6E4ULL},
+         {0xE6F7A68FD5827857ULL, 0xA9C1F2F120B62A20ULL, 0x62D0DD8B0DFC8328ULL,
+          0x2F6D2F89E03851B7ULL, 0x3567266E78B5A868ULL, 0xA0D7322205BF00AAULL}},
+        {{0x4D96D76CE487C983ULL, 0xC2BFACD8AB445FF4ULL, 0x7AFB9F4692C4AF2BULL,
+          0x9757D65B52F9CB3BULL, 0xBBA968AD77D9CFBFULL, 0x49CCB4A66CE33C3BULL},
+         {0x326AAC9D574B9063ULL, 0x57A46188D99676BFULL, 0xA9DF28D229218E41ULL,
+          0x85610B2958C7D2F3ULL, 0xBF3EEF977DE1EAB4ULL, 0x61F1AE6F569628B3ULL}},
+        {{0x3532BE3061E3AE24ULL, 0x1210FA0D2CCEDEC3ULL, 0xA7CDE7E4D37CB4D9ULL,
+          0x50EC48B1BE76EE9CULL, 0x872C628A1B140FFDULL, 0x4BEA5D05E36C9124ULL},
+         {0x58F5BDE1230F5271ULL, 0x12E77926C9E5B399ULL, 0x749AFB98271F8320ULL,
+          0x156CF3324740B4FAULL, 0x5BA83E6037D031E6ULL, 0xADE940BA5D99C76EULL}},
+        {{0xEDD1C6C40578A458ULL, 0xA6E15AC7AD33BACFULL, 0x0B3598FDA45CFD14ULL,
+          0x824560ED00A94FEDULL, 0xECABD56385E3C820ULL, 0x6B150F9E53CB3977ULL},
+         {0xCABC29548D9ABEA1ULL, 0xFE9E6C6990C7398CULL, 0x6DA691ED9DF2F6B4ULL,
+          0xEAB87F3B708836E0ULL, 0xFC16C692B6DF274BULL, 0x18978120667AE098ULL}},
+        {{0x8591B01ABEFCC26AULL, 0x88E31160BF95E75BULL, 0x14395D9601680320ULL,
+          0x7A435BAC7B1B4E80ULL, 0xF19DFCD6288BB99FULL, 0x1FB7DE441E05253AULL},
+         {0xD26F1A448EDD41F9ULL, 0xB4A8C0DF320FEFF8ULL, 0x4DB2626D949B8D3EULL,
+          0xE8180518CE078BF4ULL, 0xC5D8DB2B2451E77DULL, 0xFC69954C2DD5AC78ULL}},
+        {{0xA014364B9B44248DULL, 0x69BFB9A98D2CCD11ULL, 0x136F72E1EF57DDBDULL,
+          0x0C320C4155CB046AULL, 0x6786A0D1A7921D1DULL, 0x8CAA390CE7CFADAFULL},
+         {0x1221D454BBEFEED1ULL, 0x2EDDDEC4FA143993ULL, 0xAA1D5089A1D88186ULL,
+          0x906BCDE451AA662CULL, 0x6D2E72B904972853ULL, 0x6CFFF641167E051BULL}},
+        {{0x7F028F8ECBE223F6ULL, 0xB70BC9586EC69290ULL, 0x0D7DD47773F23851ULL,
+          0x6D533209A7810E9EULL, 0x6AFEACB390CCDE48ULL, 0x8FA0D4EB3DAA6EDDULL},
+         {0xBB248800AAB9A299ULL, 0x180D300908399982ULL, 0x44A8B5D6D4888CA9ULL,
+          0x627EBFD76C8A1F72ULL, 0x1DA1DB79F6BA5DCBULL, 0x54DFEBEDCB71C82EULL}},
+        {{0xA33E01CE0567F152ULL, 0x6B1675B00C5372E4ULL, 0x27F03F8606081B2CULL,
+          0x77FB0C686AA86723ULL, 0xE2C823319EF1D7D9ULL, 0xE3A5C0DE126F6ECCULL},
+         {0x061BA8A10D387DEAULL, 0xFDCADDF48002A4EFULL, 0x63D9398DCACF7320ULL,
+          0xE2EAD18E6921E1F8ULL, 0x7D4AF2D331135A7DULL, 0x89048292527B9C2DULL}},
+        {{0xD2072866DB6B90ECULL, 0xE74F880165D747C3ULL, 0x07C058B24EB9BD06ULL,
+          0xB3D0803FC2793D83ULL, 0x79EAE11A80795C73ULL, 0x6476B8FE8C9FDCEEULL},
+         {0xC30F000E908D2CE3ULL, 0x05B87B70A56FF4F6ULL, 0xECB9C9B045CE6F39ULL,
+          0x6C1A5F7A68635FE8ULL, 0x3E2E0CD929C463BDULL, 0xAF3AEEDE817B4F50ULL}},
+        {{0xC633801D77EB0A61ULL, 0x09E92DA97ABD6244ULL, 0x79568B4913167DDCULL,
+          0x04A2F681CF4F5C90ULL, 0x8B7599EB6DFECEE0ULL, 0x884EF41E26D7D3DFULL},
+         {0x286AB97081073393ULL, 0x31F4B063528A1786ULL, 0x86C1E1B63C108AA3ULL,
+          0xADFBAF3F4681FFE1ULL, 0xDDE6FFA8F3296C32ULL, 0xE72A507346E358FEULL}},
+        {{0x3C61B207BB337FBEULL, 0x5873F7CFA1429CF3ULL, 0x11DD6990E9A989EEULL,
+          0x10D3044FD1CDA10BULL, 0x86ECC4EDFCBA9032ULL, 0xFB84FCBE754858FDULL},
+         {0x8DBF94A5DE564AD4ULL, 0x5A09711E3F29439BULL, 0xE455A8628E918F0FULL,
+          0x492DE468B80AF522ULL, 0xAF6B4A75ED380511ULL, 0xD1A58879108F2762ULL}},
+        {{0x97086CE2E0D351E0ULL, 0xEBF57B751C228C1EULL, 0x16FACDDC82579C45ULL,
+          0xD452F9289448C824ULL, 0xBFA20DA3CDD2A77DULL, 0xDF044C0C67FD5526ULL},
+         {0x7A18FE3C40909BAFULL, 0x9642A799184B1D77ULL, 0x43990A9A0B6D6AF6ULL,
+          0x45A11A3A105012E2ULL, 0x4515C97AFC804FECULL, 0x96D36047962B3E91ULL}},
+        {{0x05F5E9615260D37CULL, 0x150BA6F4640A10C8ULL, 0x5B9B6E459B07F6E9ULL,
+          0x1C7E9016AD3BDF07ULL, 0x3EF6033F7D64850AULL, 0x468CC3161FF782D9ULL},
+         {0x022EF9E4DAFB7D62ULL, 0x46F914C2B33BE2AFULL, 0x1E706770DB343CC6ULL,
+          0x7A1B47D827944EF1ULL, 0x8EC3126B655F3C53ULL, 0x81BE94D52DB30DCBULL}},
+        {{0x19126C538C5FFA99ULL, 0xE344C2E5778A555CULL, 0x4A885E6A30E49545ULL,
+          0xE117566BF9D1102DULL, 0xAF2A47B1A07861E4ULL, 0x15A69CBF5644DDD9ULL},
+         {0xBEB76797B9B360B2ULL, 0xB052BBEF8E86E536ULL, 0x06C04A0EF6128545ULL,
+          0x943220F1BBF6DD93ULL, 0xA21EAFED70FFA375ULL, 0x2C71798218342EC9ULL}},
+        {{0xA473A3637A2894C3ULL, 0xE4DB0FB8E0895307ULL, 0x399496271E8DA724ULL,
+          0xB8528A7B46C7612EULL, 0xE84966B13C2330E5ULL, 0x950AAD21C7B62A21ULL},
+         {0x35DB596A41589642ULL, 0xA093276683C29482ULL, 0xC4A4BC4CD45D1151ULL,
+          0xB99B8AAC88F40FE5ULL, 0xE2801938AFA68334ULL, 0x535B337C3CB66955ULL}},
+    },
+};
+
+/**
+ * Constant-time doubling, r = 2p. Complete: valid for every point, including
+ * infinity (Renes-Costello-Batina 2016, algorithm 6, a = -3).
+ */
+FIO_SFUNC void fio___p384_point_double_complete(
+    fio___p384_point_homogeneous_s *r,
+    const fio___p384_point_homogeneous_s *p) {
+  fio___p384_fe_s t0, t1, t2, t3, x, y, z;
+
+  fio___p384_fe_sqr(t0, p->x);
+  fio___p384_fe_sqr(t1, p->y);
+  fio___p384_fe_sqr(t2, p->z);
+  fio___p384_fe_mul(t3, p->x, p->y);
+  fio___p384_fe_add(t3, t3, t3); /* 2XY */
+  fio___p384_fe_mul(z, p->x, p->z);
+  fio___p384_fe_add(z, z, z); /* 2XZ */
+  fio___p384_fe_mul(y, FIO___P384_B, t2);
+  fio___p384_fe_sub(y, y, z);
+  fio___p384_fe_add(x, y, y);
+  fio___p384_fe_add(y, x, y); /* 3(bZ^2 - 2XZ) */
+  fio___p384_fe_sub(x, t1, y);
+  fio___p384_fe_add(y, t1, y);
+  fio___p384_fe_mul(y, x, y);
+  fio___p384_fe_mul(x, x, t3);
+  fio___p384_fe_add(t3, t2, t2);
+  fio___p384_fe_add(t2, t2, t3); /* 3Z^2 */
+  fio___p384_fe_mul(z, FIO___P384_B, z);
+  fio___p384_fe_sub(z, z, t2);
+  fio___p384_fe_sub(z, z, t0);
+  fio___p384_fe_add(t3, z, z);
+  fio___p384_fe_add(z, z, t3); /* 3(2bXZ - 3Z^2 - X^2) */
+  fio___p384_fe_add(t3, t0, t0);
+  fio___p384_fe_add(t0, t3, t0);
+  fio___p384_fe_sub(t0, t0, t2); /* 3X^2 - 3Z^2 */
+  fio___p384_fe_mul(t0, t0, z);
+  fio___p384_fe_add(y, y, t0);
+  fio___p384_fe_mul(t0, p->y, p->z);
+  fio___p384_fe_add(t0, t0, t0); /* 2YZ */
+  fio___p384_fe_mul(z, t0, z);
+  fio___p384_fe_sub(r->x, x, z);
+  fio___p384_fe_copy(r->y, y);
+  fio___p384_fe_mul(z, t0, t1);
+  fio___p384_fe_add(z, z, z);
+  fio___p384_fe_add(r->z, z, z); /* 8Y^3 Z */
+
+  fio_secure_zero(t0, sizeof(t0));
+  fio_secure_zero(t1, sizeof(t1));
+  fio_secure_zero(t2, sizeof(t2));
+  fio_secure_zero(t3, sizeof(t3));
+  fio_secure_zero(x, sizeof(x));
+  fio_secure_zero(y, sizeof(y));
+  fio_secure_zero(z, sizeof(z));
+}
+
+/**
+ * Constant-time mixed addition, r = p + q. Complete: valid for every p
+ * (infinity, q and -q included) and every affine q, with no special cases
+ * (Renes-Costello-Batina 2016, algorithm 5, a = -3).
+ */
+FIO_SFUNC void fio___p384_point_add_mixed_complete(
+    fio___p384_point_homogeneous_s *r,
+    const fio___p384_point_homogeneous_s *p,
+    const fio___p384_point_affine_s *q) {
+  fio___p384_fe_s t0, t1, t2, t3, t4, x, y, z;
+
+  fio___p384_fe_mul(t0, p->x, q->x);
+  fio___p384_fe_mul(t1, p->y, q->y);
+  fio___p384_fe_add(t3, q->x, q->y);
+  fio___p384_fe_add(t4, p->x, p->y);
+  fio___p384_fe_mul(t3, t3, t4);
+  fio___p384_fe_add(t4, t0, t1);
+  fio___p384_fe_sub(t3, t3, t4); /* X1 Y2 + X2 Y1 */
+  fio___p384_fe_mul(t4, q->y, p->z);
+  fio___p384_fe_add(t4, t4, p->y); /* Y2 Z1 + Y1 */
+  fio___p384_fe_mul(y, q->x, p->z);
+  fio___p384_fe_add(y, y, p->x); /* X2 Z1 + X1 */
+  fio___p384_fe_mul(z, FIO___P384_B, p->z);
+  fio___p384_fe_sub(x, y, z);
+  fio___p384_fe_add(z, x, x);
+  fio___p384_fe_add(x, x, z);
+  fio___p384_fe_sub(z, t1, x);
+  fio___p384_fe_add(x, t1, x);
+  fio___p384_fe_mul(y, FIO___P384_B, y);
+  fio___p384_fe_add(t1, p->z, p->z);
+  fio___p384_fe_add(t2, t1, p->z); /* 3 Z1 */
+  fio___p384_fe_sub(y, y, t2);
+  fio___p384_fe_sub(y, y, t0);
+  fio___p384_fe_add(t1, y, y);
+  fio___p384_fe_add(y, t1, y);
+  fio___p384_fe_add(t1, t0, t0);
+  fio___p384_fe_add(t0, t1, t0);
+  fio___p384_fe_sub(t0, t0, t2); /* 3 X1 X2 - 3 Z1 */
+  fio___p384_fe_mul(t1, t4, y);
+  fio___p384_fe_mul(t2, t0, y);
+  fio___p384_fe_mul(y, x, z);
+  fio___p384_fe_add(r->y, y, t2);
+  fio___p384_fe_mul(x, t3, x);
+  fio___p384_fe_sub(r->x, x, t1);
+  fio___p384_fe_mul(z, t4, z);
+  fio___p384_fe_mul(t1, t3, t0);
+  fio___p384_fe_add(r->z, z, t1);
+
+  fio_secure_zero(t0, sizeof(t0));
+  fio_secure_zero(t1, sizeof(t1));
+  fio_secure_zero(t2, sizeof(t2));
+  fio_secure_zero(t3, sizeof(t3));
+  fio_secure_zero(t4, sizeof(t4));
+  fio_secure_zero(x, sizeof(x));
+  fio_secure_zero(y, sizeof(y));
+  fio_secure_zero(z, sizeof(z));
+}
+
+/**
+ * Recodes k (0 <= k <= n) for the comb, constant-time.
+ *
+ * With k' = k (k odd) or n - k (k even), k' is odd and equals
+ * sum(i < 384, (bit i of d ? 1 : -1) * 2^i) for d = (k' >> 1) | 2^383, so no
+ * comb digit is ever zero. Returns 1 if k' = n - k (negate the result).
+ */
+FIO_SFUNC uint64_t fio___p384_comb_recode(uint64_t d[6],
+                                          const fio___p384_scalar_s k) {
+  const uint64_t even = (k[0] & 1) ^ 1;
+  const uint64_t mask = fio___p384_ct_opaque((uint64_t)0 - even);
+  uint64_t t[6], borrow = 0;
+  for (int i = 0; i < 6; ++i)
+    t[i] = fio_math_subc64(FIO___P384_N[i], k[i], borrow, &borrow);
+  for (int i = 0; i < 6; ++i)
+    t[i] = fio_ct_mux64(mask, t[i], k[i]);
+  for (int i = 0; i < 5; ++i)
+    d[i] = (t[i] >> 1) | (t[i + 1] << 63);
+  d[5] = (t[5] >> 1) | (1ULL << 63);
+  fio_secure_zero(t, sizeof(t));
+  return even;
+}
+
+/**
+ * Collects the comb digit of block j (0..1) at column c (0..31), constant-time.
+ * Returns the table index and sets `neg` to 1 if the entry must be negated.
+ */
+FIO_IFUNC uint64_t fio___p384_comb_digit(uint64_t *neg,
+                                         const uint64_t d[6],
+                                         size_t j,
+                                         size_t c) {
+  uint64_t v = 0;
+  for (size_t i = 0; i < 6; ++i) {
+    const size_t bit = (((j * 6) + i) << 5) + c;
+    v |= ((d[bit >> 6] >> (bit & 63)) & 1) << i;
+  }
+  *neg = (v >> 5) ^ 1;
+  return (v ^ ((uint64_t)0 - *neg)) & 31; /* negative: complement the index */
+}
+
+/**
+ * Base point multiplication: r = k * G, 0 <= k <= n (constant-time).
+ *
+ * Use this for secret scalars. Signed comb: 32 columns, two table points each.
+ * Every lookup reads the whole block and selects with masks, and the complete
+ * formulas have no exceptional cases, so no branch or address depends on k.
+ */
+FIO_SFUNC void fio___p384_point_mul_base(fio___p384_point_jacobian_s *r,
+                                         const fio___p384_scalar_s k) {
+  uint64_t d[6];
+  fio___p384_point_homogeneous_s acc;
+  fio___p384_point_affine_s q;
+  fio___p384_fe_s neg_y;
+  const uint64_t flip = fio___p384_comb_recode(d, k);
+
+  fio___p384_fe_zero(acc.x);
+  fio___p384_fe_one(acc.y);
+  fio___p384_fe_zero(acc.z);
+
+  for (size_t c = 32; c--;) {
+    if (c != 31)
+      fio___p384_point_double_complete(&acc, &acc);
+    for (size_t j = 0; j < 2; ++j) {
+      uint64_t neg;
+      const uint64_t index = fio___p384_comb_digit(&neg, d, j, c);
+      FIO_MEMSET(&q, 0, sizeof(q));
+      for (uint64_t m = 0; m < 32; ++m) {
+        const fio___p384_point_affine_s *e = FIO___P384_G_COMB[j] + m;
+        const uint64_t mask = fio___p384_ct_opaque(
+            (uint64_t)0 - (uint64_t)fio_ct_false(m ^ index));
+        for (int i = 0; i < 6; ++i) {
+          q.x[i] |= e->x[i] & mask;
+          q.y[i] |= e->y[i] & mask;
+        }
+      }
+      const uint64_t nmask = fio___p384_ct_opaque((uint64_t)0 - (neg ^ flip));
+      fio___p384_fe_neg(neg_y, q.y);
+      for (int i = 0; i < 6; ++i)
+        q.y[i] = fio_ct_mux64(nmask, neg_y[i], q.y[i]);
+      fio___p384_point_add_mixed_complete(&acc, &acc, &q);
+    }
+  }
+
+  /* (X:Y:Z) homogeneous is (XZ : YZ^2 : Z) Jacobian, infinity keeps Z = 0 */
+  fio___p384_fe_mul(r->x, acc.x, acc.z);
+  fio___p384_fe_sqr(neg_y, acc.z);
+  fio___p384_fe_mul(r->y, acc.y, neg_y);
+  fio___p384_fe_copy(r->z, acc.z);
+
+  fio_secure_zero(d, sizeof(d));
+  fio_secure_zero(&acc, sizeof(acc));
+  fio_secure_zero(&q, sizeof(q));
+  fio_secure_zero(neg_y, sizeof(neg_y));
+}
+
+/* *****************************************************************************
+Variable-Time Double Scalar Multiplication (public values only)
+***************************************************************************** */
+
+/** Jacobian addition: r = p + q (variable time: public points only). */
+FIO_SFUNC void fio___p384_point_add(fio___p384_point_jacobian_s *r,
+                                    const fio___p384_point_jacobian_s *p,
+                                    const fio___p384_point_jacobian_s *q) {
+  if (fio___p384_point_is_infinity(p)) {
+    *r = *q;
+    return;
+  }
+  if (fio___p384_point_is_infinity(q)) {
+    *r = *p;
+    return;
+  }
+
+  fio___p384_fe_s z1z1, z2z2, u1, s1, h, rr, hh, hhh, v, z;
+  fio___p384_fe_sqr(z1z1, p->z);
+  fio___p384_fe_sqr(z2z2, q->z);
+  fio___p384_fe_mul(u1, p->x, z2z2);
+  fio___p384_fe_mul(h, q->x, z1z1);
+  fio___p384_fe_sub(h, h, u1); /* H = X2 Z1^2 - X1 Z2^2 */
+  fio___p384_fe_mul(s1, p->y, z2z2);
+  fio___p384_fe_mul(s1, s1, q->z);
+  fio___p384_fe_mul(rr, q->y, z1z1);
+  fio___p384_fe_mul(rr, rr, p->z);
+  fio___p384_fe_sub(rr, rr, s1); /* R = Y2 Z1^3 - Y1 Z2^3 */
+
+  if (fio___p384_fe_is_zero(h)) {
+    if (fio___p384_fe_is_zero(rr))
+      fio___p384_point_double(r, p);
+    else
+      fio___p384_point_set_infinity(r);
+    return;
+  }
+
+  fio___p384_fe_sqr(hh, h);
+  fio___p384_fe_mul(hhh, hh, h);
+  fio___p384_fe_mul(v, u1, hh);
+  fio___p384_fe_mul(z, p->z, q->z);
+  fio___p384_fe_mul(r->z, z, h);
+  fio___p384_fe_sqr(r->x, rr); /* X3 = R^2 - H^3 - 2V */
+  fio___p384_fe_sub(r->x, r->x, hhh);
+  fio___p384_fe_sub(r->x, r->x, v);
+  fio___p384_fe_sub(r->x, r->x, v);
+  fio___p384_fe_sub(v, v, r->x); /* Y3 = R(V - X3) - S1 H^3 */
+  fio___p384_fe_mul(v, rr, v);
+  fio___p384_fe_mul(s1, s1, hhh);
+  fio___p384_fe_sub(r->y, v, s1);
+}
+
+/** Width-5 NAF of a public scalar: digits are 0 or odd, in -15..15. */
+FIO_SFUNC void fio___p384_scalar_wnaf(int8_t naf[385],
+                                      const fio___p384_scalar_s k) {
+  uint64_t carry = 0;
+  FIO_MEMSET(naf, 0, 385);
+  for (size_t i = 0; i < 385;) {
+    uint64_t w = 0;
+    for (size_t b = i; b < i + 5 && b < 384; ++b)
+      w |= ((k[b >> 6] >> (b & 63)) & 1) << (b - i);
+    if ((w & 1) == carry) {
+      ++i;
+      continue;
+    }
+    w += carry;
+    carry = w >> 4;
+    naf[i] = (int8_t)((int)w - (int)(carry << 5));
+    i += 5;
+  }
+}
+
 /**
  * Double scalar multiplication: r = u1*G + u2*Q
- * Uses Shamir's trick for efficiency.
+ *
+ * NOT constant time: public values only (signature verification).
+ * Width-5 NAF for Q; the base point comb shares the last 32 doublings.
  */
 FIO_SFUNC void fio___p384_point_mul2(fio___p384_point_jacobian_s *r,
                                      const fio___p384_scalar_s u1,
                                      const fio___p384_scalar_s u2,
                                      const fio___p384_point_affine_s *q) {
-  /* Base point G */
-  fio___p384_point_affine_s g;
-  fio___p384_fe_copy(g.x, FIO___P384_GX);
-  fio___p384_fe_copy(g.y, FIO___P384_GY);
+  fio___p384_point_jacobian_s odd[8], q2; /* odd[i] = (2i + 1) * Q */
+  int8_t naf[385];
+  uint64_t d[6];
+  const uint64_t flip = fio___p384_comb_recode(d, u1);
 
-  /* Precompute G + Q */
-  fio___p384_point_jacobian_s gpq;
-  fio___p384_point_to_jacobian(&gpq, &g);
-  fio___p384_point_add_mixed(&gpq, &gpq, q);
-  /* G + Q is infinity iff Q == -G; adding infinity is then a no-op (never
-   * use the (0,0) affine placeholder as a point). */
-  const int gpq_inf = fio___p384_point_is_infinity(&gpq);
-  fio___p384_point_affine_s gpq_affine;
-  fio___p384_point_to_affine(&gpq_affine, &gpq);
+  fio___p384_point_to_jacobian(odd, q);
+  fio___p384_point_double(&q2, odd);
+  for (size_t i = 1; i < 8; ++i)
+    fio___p384_point_add(odd + i, odd + i - 1, &q2);
+  fio___p384_scalar_wnaf(naf, u2);
 
   fio___p384_point_set_infinity(r);
-
-  /* Find highest set bit in either scalar */
-  int start_bit = 383;
-  while (start_bit >= 0) {
-    int limb = start_bit / 64;
-    int bit = start_bit % 64;
-    if ((u1[limb] & (1ULL << bit)) || (u2[limb] & (1ULL << bit)))
-      break;
-    --start_bit;
-  }
-
-  if (start_bit < 0)
-    return;
-
-  /* Shamir's trick: process both scalars simultaneously */
-  for (int i = start_bit; i >= 0; --i) {
+  for (size_t i = 385; i--;) {
     fio___p384_point_double(r, r);
-
-    int limb = i / 64;
-    int bit = i % 64;
-    int b1 = (u1[limb] >> bit) & 1;
-    int b2 = (u2[limb] >> bit) & 1;
-
-    if (b1 && b2) {
-      if (!gpq_inf)
-        fio___p384_point_add_mixed(r, r, &gpq_affine);
-    } else if (b1) {
-      fio___p384_point_add_mixed(r, r, &g);
-    } else if (b2) {
-      fio___p384_point_add_mixed(r, r, q);
+    if (naf[i] > 0) {
+      fio___p384_point_add(r, r, odd + (naf[i] >> 1));
+    } else if (naf[i]) {
+      fio___p384_point_jacobian_s t = odd[(-naf[i]) >> 1];
+      fio___p384_fe_neg(t.y, t.y);
+      fio___p384_point_add(r, r, &t);
+    }
+    for (size_t j = 0; i < 32 && j < 2; ++j) {
+      uint64_t neg;
+      const uint64_t index = fio___p384_comb_digit(&neg, d, j, i);
+      fio___p384_point_affine_s t = FIO___P384_G_COMB[j][index];
+      if (neg ^ flip)
+        fio___p384_fe_neg(t.y, t.y);
+      fio___p384_point_add_mixed(r, r, &t);
     }
   }
 }
@@ -1449,33 +2019,23 @@ SFUNC int fio_ecdsa_p384_verify_raw(const uint8_t r_bytes[48],
   if (fio___p384_point_is_infinity(&R_jac))
     return -1;
 
-  /* Convert R to affine */
-  fio___p384_point_affine_s R_aff;
-  fio___p384_point_to_affine(&R_aff, &R_jac);
+  /* Accept iff R.x mod n == r, i.e. R.x is r or r + n (R.x < p < 2n). Compare
+   * X == x * Z^2 rather than inverting Z. */
+  fio___p384_fe_s zz, x;
+  fio___p384_fe_sqr(zz, R_jac.z);
+  fio___p384_fe_mul(x, r, zz); /* r < n < p: a canonical field element */
+  if (!fio___p384_fe_eq(x, R_jac.x))
+    return 0;
 
-  /* Get R.x as bytes */
-  uint8_t rx_bytes[48];
-  fio___p384_fe_to_bytes(rx_bytes, R_aff.x);
-
-  /* Load R.x as scalar and reduce mod n */
-  fio___p384_scalar_s rx;
-  fio___p384_scalar_from_bytes(rx, rx_bytes);
-  while (fio___p384_scalar_gte_n(rx)) {
-    uint64_t borrow = 0;
-    rx[0] = fio_math_subc64(rx[0], FIO___P384_N[0], 0, &borrow);
-    rx[1] = fio_math_subc64(rx[1], FIO___P384_N[1], borrow, &borrow);
-    rx[2] = fio_math_subc64(rx[2], FIO___P384_N[2], borrow, &borrow);
-    rx[3] = fio_math_subc64(rx[3], FIO___P384_N[3], borrow, &borrow);
-    rx[4] = fio_math_subc64(rx[4], FIO___P384_N[4], borrow, &borrow);
-    rx[5] = fio_math_subc64(rx[5], FIO___P384_N[5], borrow, &borrow);
-  }
-
-  /* Verify r == R.x mod n */
-  if (r[0] != rx[0] || r[1] != rx[1] || r[2] != rx[2] || r[3] != rx[3] ||
-      r[4] != rx[4] || r[5] != rx[5])
+  uint64_t carry = 0, borrow = 0;
+  for (int i = 0; i < 6; ++i)
+    r[i] = fio_math_addc64(r[i], FIO___P384_N[i], carry, &carry);
+  for (int i = 0; i < 6; ++i)
+    x[i] = fio_math_subc64(r[i], FIO___P384_P[i], borrow, &borrow);
+  if (carry || !borrow) /* r + n >= p: not a field element */
     return -1;
-
-  return 0;
+  fio___p384_fe_mul(x, r, zz);
+  return fio___p384_fe_eq(x, R_jac.x) ? -1 : 0;
 }
 
 /**
@@ -1494,15 +2054,6 @@ SFUNC int fio_ecdsa_p384_verify_raw(const uint8_t r_bytes[48],
  */
 FIO_SFUNC int fio___p384_point_decompress(fio___p384_point_affine_s *p,
                                           const uint8_t compressed[49]) {
-  /* (p+1)/4 in little-endian limbs: p = 3 (mod 4), so sqrt(a) = a^((p+1)/4) */
-  static const uint64_t exp[6] = {
-      0x0000000040000000ULL, /* exp[0] */
-      0xBFFFFFFFC0000000ULL, /* exp[1] */
-      0xFFFFFFFFFFFFFFFFULL, /* exp[2] */
-      0xFFFFFFFFFFFFFFFFULL, /* exp[3] */
-      0xFFFFFFFFFFFFFFFFULL, /* exp[4] */
-      0x3FFFFFFFFFFFFFFFULL, /* exp[5] */
-  };
   const uint8_t prefix = compressed[0];
   if (prefix != 0x02 && prefix != 0x03)
     return -1;
@@ -1512,7 +2063,7 @@ FIO_SFUNC int fio___p384_point_decompress(fio___p384_point_affine_s *p,
     return -1;
 
   /* y^2 = x^3 - 3x + b */
-  fio___p384_fe_s y2, t, y, base;
+  fio___p384_fe_s y2, t, y, x30;
   fio___p384_fe_sqr(t, p->x);
   fio___p384_fe_mul(t, t, p->x);
   fio___p384_fe_sub(t, t, p->x);
@@ -1520,18 +2071,12 @@ FIO_SFUNC int fio___p384_point_decompress(fio___p384_point_affine_s *p,
   fio___p384_fe_sub(t, t, p->x);
   fio___p384_fe_add(y2, t, FIO___P384_B);
 
-  /* y = y2^((p+1)/4): square-and-multiply, LSB to MSB */
-  fio___p384_fe_one(y);
-  fio___p384_fe_copy(base, y2);
-  for (int i = 0; i < 6; ++i) {
-    uint64_t bits = exp[i];
-    for (int j = 0; j < 64; ++j) {
-      if (bits & 1)
-        fio___p384_fe_mul(y, y, base);
-      fio___p384_fe_sqr(base, base);
-      bits >>= 1;
-    }
-  }
+  /* p = 3 (mod 4), so y = y2^((p+1)/4): 255 ones, a zero, 32 ones, 63 zeros,
+   * a one and 30 zeros */
+  fio___p384_fe_pow_prefix(y, x30, y2);
+  fio___p384_fe_sqr_n(y, y, 64);
+  fio___p384_fe_mul(y, y, y2);
+  fio___p384_fe_sqr_n(y, y, 30);
 
   /* y^2 must equal y2, otherwise x is not on the curve */
   fio___p384_fe_sqr(t, y);
@@ -1627,7 +2172,7 @@ SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
   int rc = -1;
   fio___p384_scalar_s d = {0}, e = {0}, k = {0}, k_inv = {0};
   fio___p384_scalar_s r_scalar = {0}, s_scalar = {0}, tmp = {0};
-  fio___p384_point_affine_s g = {0}, R_aff = {0};
+  fio___p384_point_affine_s R_aff = {0};
   fio___p384_point_jacobian_s R_jac = {0};
   uint8_t k_bytes[48] = {0};
   uint8_t r_bytes[48] = {0}, s_bytes[48] = {0};
@@ -1657,9 +2202,6 @@ SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
   fio___p384_scalar_from_bytes(e, msg_hash);
   fio___p384_scalar_sub_n_if(e, (uint64_t)fio___p384_scalar_gte_n(e));
 
-  fio___p384_fe_copy(g.x, FIO___P384_GX);
-  fio___p384_fe_copy(g.y, FIO___P384_GY);
-
   /* Generate random k and compute signature. */
   for (int attempts = 0; attempts < 100; ++attempts) {
     /* Generate random nonce k in the valid scalar range 0 < k < n.
@@ -1672,8 +2214,8 @@ SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
       continue;
     }
 
-    /* Compute R = k * G (constant-time ladder) */
-    fio___p384_point_mul(&R_jac, k, &g);
+    /* Compute R = k * G (constant-time comb) */
+    fio___p384_point_mul_base(&R_jac, k);
 
     if (fio___p384_point_is_infinity(&R_jac)) {
       FIO___P384_SIGN_CLEAR_ATTEMPT();
@@ -1732,7 +2274,6 @@ SFUNC int fio_ecdsa_p384_sign_raw(uint8_t r[48],
 cleanup:
   fio_secure_zero(d, sizeof(d));
   fio_secure_zero(e, sizeof(e));
-  fio_secure_zero(&g, sizeof(g));
   FIO___P384_SIGN_CLEAR_ATTEMPT();
 #undef FIO___P384_SIGN_CLEAR_ATTEMPT
   return rc;
@@ -1780,7 +2321,7 @@ SFUNC int fio_p384_public_key(uint8_t public_key[97],
 
   int rc = -1;
   fio___p384_scalar_s k = {0};
-  fio___p384_point_affine_s g = {0}, pub_aff = {0};
+  fio___p384_point_affine_s pub_aff = {0};
   fio___p384_point_jacobian_s pub_jac = {0};
 
   /* Load and validate the secret scalar: 0 < k < n */
@@ -1790,10 +2331,8 @@ SFUNC int fio_p384_public_key(uint8_t public_key[97],
     goto cleanup;
   }
 
-  /* Compute public key = k * G (constant-time ladder) */
-  fio___p384_fe_copy(g.x, FIO___P384_GX);
-  fio___p384_fe_copy(g.y, FIO___P384_GY);
-  fio___p384_point_mul(&pub_jac, k, &g);
+  /* Compute public key = k * G (constant-time comb) */
+  fio___p384_point_mul_base(&pub_jac, k);
   fio___p384_point_to_affine(&pub_aff, &pub_jac);
 
   /* Serialize: 0x04 || x || y */

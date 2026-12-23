@@ -3725,6 +3725,311 @@ static void test_header_iteration(void) {
   fio_http_free(h);
 }
 
+/* ===========================================================================
+   Server: a finished handle never touches its connection's (next) response
+
+   Connections outlive handles and store the pending response headers. Once a
+   response finished, the connection state belongs to the next request:
+   - freeing an earlier handle must not discard the next response's headers.
+   - upgrade refusals must not restore old connection state, nor release the IO
+     reference that finishing the response releases.
+
+   Every order of events is forced (never timed). Bodies are discarded for 204
+   responses, so an unfinished 204 write leaves its headers pending.
+   ===========================================================================
+ */
+
+static struct {
+  fio_http_s *held;
+  fio_io_s *client;
+  fio_io_async_s *worker;
+  const char *second; /* sent once the first response arrived */
+  const char *third;  /* sent once the refusal task completed */
+  size_t pending;
+  size_t wait_failed;
+  size_t io_refs;
+} test_own;
+
+#define TEST_OWN_WAIT(cond)                                                    \
+  do {                                                                         \
+    const int64_t limit___ = fio_time_milli() + 2000;                          \
+    while (!(cond) && fio_time_milli() < limit___)                             \
+      FIO_THREAD_RESCHEDULE();                                                 \
+    if (!(cond))                                                               \
+      fio_atomic_add(&test_own.wait_failed, 1);                                \
+  } while (0)
+
+static int test_own_is(fio_http_s *h, const char *path) {
+  fio_str_info_s p = fio_http_path(h);
+  return p.len == strlen(path) && !FIO_MEMCMP(p.buf, path, p.len);
+}
+
+/* starts a response, leaving its (serialized) headers pending */
+static void test_own_pend(fio_http_s *h) {
+  fio_http_status_set(h, 204);
+  fio_http_write(h, .buf = "x", .len = 1, .copy = 1);
+}
+
+static void test_own_on_http(fio_http_s *h) {
+  if (test_own_is(h, "/hold") || test_own_is(h, "/linger")) {
+    test_own.held = fio_http_dup(h);
+    fio_http_write(h, .buf = "ok", .len = 2, .copy = 1, .finish = 1);
+    if (test_own_is(h, "/linger")) /* return once the next response started */
+      TEST_OWN_WAIT(fio_atomic_or(&test_own.pending, 0));
+    return;
+  }
+  if (test_own_is(h, "/release")) {
+    test_own_pend(h);
+    fio_atomic_add(&test_own.pending, 1);
+    TEST_OWN_WAIT(fio_http_references(test_own.held) == 1);
+    fio_http_free(test_own.held); /* destroys the first (finished) handle */
+    test_own.held = NULL;
+    fio_http_finish(h);
+    return;
+  }
+  if (test_own_is(h, "/unfinished")) { /* finished by the handle's release */
+    test_own_pend(h);
+    return;
+  }
+  if (test_own_is(h, "/last"))
+    test_own.io_refs = (size_t)fio___io_references(fio_http_io(h));
+  fio_http_write(h, .buf = "ok", .len = 2, .copy = 1, .finish = 1);
+}
+
+static void test_own_send_third(void *ignr1, void *ignr2) {
+  if (test_own.client)
+    fio_io_write(test_own.client,
+                 (void *)test_own.third,
+                 strlen(test_own.third));
+  (void)ignr1, (void)ignr2;
+}
+
+/* runs on the (only) worker thread, once the refusal task returned */
+static void test_own_refused(void *ignr1, void *ignr2) {
+  fio_io_defer(test_own_send_third, NULL, NULL);
+  (void)ignr1, (void)ignr2;
+}
+
+static int test_own_on_authenticate(fio_http_s *h) {
+  if (test_own_is(h, "/default"))
+    return -1;
+  if (test_own_is(h, "/pending")) {
+    test_own_pend(h);
+    return -1;
+  }
+  fio_http_status_set(h, 401);
+  fio_http_write(h, .buf = "no", .len = 2, .copy = 1, .finish = 1);
+  if (test_own_is(h, "/parsing")) {
+    /* refuse only after the IO thread parsed a part of the next request */
+    fio___http_connection_s *c = (fio___http_connection_s *)fio_http_cdata(h);
+    TEST_OWN_WAIT(fio_atomic_or(&c->state.http.header_bytes, 0));
+    fio_queue_push(test_own.worker->q, test_own_refused, NULL, NULL);
+  }
+  return -1;
+}
+
+static void test_own_client_on_attach(fio_io_s *io) {
+  test_own.client = io;
+  test_h1f_client_on_attach(io);
+}
+
+static void test_own_client_on_data(fio_io_s *io) {
+  test_h1f_client_on_data(io);
+  if (!test_own.second || !test_h1f.received)
+    return;
+  const char *second = test_own.second;
+  test_own.second = NULL;
+  fio_io_write(io, (void *)second, strlen(second));
+}
+
+static void test_own_client_on_close(void *iobuf, void *udata) {
+  test_own.client = NULL;
+  test_h1f_client_on_close(iobuf, udata);
+}
+
+static void test_http_server_handle_ownership(void) {
+  fprintf(stderr, "  * server handles never touch the next response's state\n");
+#define TEST_OWN_GET(path) "GET " path " HTTP/1.1\r\nHost: x\r\n"
+#define TEST_OWN_WS                                                            \
+  "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" \
+  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+#define TEST_OWN_SSE  "Accept: text/event-stream\r\n\r\n"
+#define TEST_OWN_LAST TEST_OWN_GET("/last") "Connection: close\r\n\r\n"
+  static const struct {
+    const char *name;
+    const char *request;
+    const char *second;
+    const char *third;
+    const char *status1;
+    const char *status2;
+    int workers; /* minimal worker thread count */
+    int workers_max;
+  } cases[] = {
+      {"held handle freed during the next response",
+       TEST_OWN_GET("/hold") "\r\n" TEST_OWN_GET(
+           "/release") "Connection: close\r\n\r\n",
+       NULL,
+       NULL,
+       "HTTP/1.1 200 ",
+       "HTTP/1.1 204 ",
+       0,
+       2},
+      {"callback returns during the next response",
+       TEST_OWN_GET("/linger") "\r\n" TEST_OWN_GET(
+           "/release") "Connection: close\r\n\r\n",
+       NULL,
+       NULL,
+       "HTTP/1.1 200 ",
+       "HTTP/1.1 204 ",
+       2,
+       2},
+      {"unfinished response",
+       TEST_OWN_GET("/unfinished") "\r\n",
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 204 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"WebSocket refusal, default response",
+       TEST_OWN_GET("/default") TEST_OWN_WS,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 403 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"SSE refusal, default response",
+       TEST_OWN_GET("/default") TEST_OWN_SSE,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 403 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"WebSocket refusal, application response",
+       TEST_OWN_GET("/custom") TEST_OWN_WS,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 401 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"SSE refusal, application response",
+       TEST_OWN_GET("/custom") TEST_OWN_SSE,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 401 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"WebSocket refusal, unfinished application response",
+       TEST_OWN_GET("/pending") TEST_OWN_WS,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 204 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"SSE refusal, unfinished application response",
+       TEST_OWN_GET("/pending") TEST_OWN_SSE,
+       TEST_OWN_LAST,
+       NULL,
+       "HTTP/1.1 204 ",
+       "HTTP/1.1 200 ",
+       0,
+       2},
+      {"WebSocket refusal while the next request is parsed",
+       TEST_OWN_GET("/parsing") TEST_OWN_WS,
+       TEST_OWN_GET("/last"),
+       "Connection: close\r\n\r\n",
+       "HTTP/1.1 401 ",
+       "HTTP/1.1 200 ",
+       1,
+       1},
+  };
+  static fio_io_protocol_s raw_client;
+  static fio_io_async_s workers[2] = {FIO_IO_ASYN_INIT, FIO_IO_ASYN_INIT};
+  fio_io_async_attach(workers, 1);
+  fio_io_async_attach(workers + 1, 2);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    for (int t = cases[i].workers; t <= cases[i].workers_max; ++t) {
+      const uintptr_t generation = test_h1f.generation + 1;
+      raw_client = (fio_io_protocol_s){
+          .on_attach = test_own_client_on_attach,
+          .on_data = test_own_client_on_data,
+          .on_close = test_own_client_on_close,
+          .on_timeout = fio_io_touch,
+          .timeout = 10000,
+      };
+      FIO_MEMSET(&test_h1f, 0, sizeof(test_h1f));
+      FIO_MEMSET(&test_own, 0, sizeof(test_own));
+      test_h1f.client_fd = FIO_SOCKET_INVALID;
+      test_h1f.generation = generation;
+      test_h1f.request = cases[i].request;
+      test_own.second = cases[i].second;
+      test_own.third = cases[i].third;
+      test_own.worker = t ? workers + (t - 1) : NULL;
+      fio_io_run_every(.fn = test_h1f_timeout,
+                       .udata1 = (void *)generation,
+                       .every = 5000,
+                       .repetitions = 1);
+      fio_http_listener_s *l =
+          fio_http_listen("tcp://127.0.0.1:0",
+                          .on_http = test_own_on_http,
+                          .on_authenticate_websocket = test_own_on_authenticate,
+                          .on_authenticate_sse = test_own_on_authenticate,
+                          .queue = test_own.worker);
+      FIO_ASSERT(l, "%s: listener failed", cases[i].name);
+      char url[128];
+      snprintf(url,
+               sizeof(url),
+               "tcp://127.0.0.1:%u",
+               test_ws_listener_port(l));
+      FIO_ASSERT(fio_io_connect(url,
+                                .protocol = &raw_client,
+                                .on_failed = test_h1f_client_on_failed),
+                 "%s: raw connect failed",
+                 cases[i].name);
+      test_h1f.active = 1;
+      fio_io_start(0);
+      test_h1f.active = 0;
+      fio_io_listen_stop((fio_io_listener_s *)l);
+      fio___io_queue_perform_all();
+
+      const char *second = strstr(test_h1f.wire + 1, "HTTP/1.1 ");
+      FIO_ASSERT(!test_h1f.connect_failed && !test_h1f.timed_out &&
+                     !test_own.wait_failed && test_h1f.eof,
+                 "%s (%d workers): connect %d, timeout %d, wait %zu, eof %d\n%s",
+                 cases[i].name,
+                 t,
+                 test_h1f.connect_failed,
+                 test_h1f.timed_out,
+                 test_own.wait_failed,
+                 test_h1f.eof,
+                 test_h1f.wire);
+      FIO_ASSERT(test_h1f_count("HTTP/1.1 ") == 2 &&
+                     !strncmp(test_h1f.wire, cases[i].status1, 13) &&
+                     !strncmp(second, cases[i].status2, 13),
+                 "%s (%d workers): unexpected responses:\n%s",
+                 cases[i].name,
+                 t,
+                 test_h1f.wire);
+      /* the connection's own reference + the request's */
+      FIO_ASSERT(!test_own.io_refs || test_own.io_refs == 2,
+                 "%s (%d workers): IO reference count %zu != 2",
+                 cases[i].name,
+                 t,
+                 test_own.io_refs);
+    }
+  }
+#undef TEST_OWN_GET
+#undef TEST_OWN_WS
+#undef TEST_OWN_SSE
+#undef TEST_OWN_LAST
+}
+#undef TEST_OWN_WAIT
+
 int main(void) {
 #if defined(_WIN32)
   /* Permanent diagnostic net: make any future Windows CI hard crash
@@ -3759,6 +4064,7 @@ int main(void) {
   test_http_server_rejects_response();
   test_http_server_close_pipeline();
   test_http_server_h1_framing();
+  test_http_server_handle_ownership();
   test_http_server_body_limit_rejections();
 #if FIO_OS_POSIX
   test_http_server_body_store_failure();
