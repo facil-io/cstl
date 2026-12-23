@@ -24605,7 +24605,9 @@ _Symbol type:_ `macro`
 
 ```c
 #define FIO_QUEUE_STATIC_INIT(queue)   \
-  { .consumers = FIO_LIST_INIT((queue).consumers), }
+  {   \
+    .consumers = { .next = &(queue).consumers, .prev = &(queue).consumers },   \
+  }
 ```
 
 May be used to initialize global, static memory, queues.

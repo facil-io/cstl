@@ -3957,6 +3957,16 @@ FIO_IFUNC bool fio_math_is_iprime(int64_t n) {
 64bit addition (ADD) / subtraction (SUB) / multiplication (MUL) with carry.
 ***************************************************************************** */
 
+/* MSVC x64 (no __int128 / GNU builtins): use intrinsics (<intrin.h> above).
+ * The portable fallbacks are miscompiled by MSVC >= 19.51 at /O1 and /O2
+ * (inlined fio_math_mulc64 with a constant operand). */
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) &&        \
+    defined(_M_X64) && !defined(_M_ARM64EC)
+#define FIO___MATH_MSVC_X64 1
+#else
+#define FIO___MATH_MSVC_X64 0
+#endif
+
 /** Add with carry. */
 FIO_MIFN uint64_t fio_math_addc64(uint64_t a,
                                   uint64_t b,
@@ -3970,6 +3980,13 @@ FIO_MIFN uint64_t fio_math_addc64(uint64_t a,
   __uint128_t u = (__uint128_t)a + b + carry_in;
   *carry_out = (uint64_t)(u >> 64U);
   return (uint64_t)u;
+#elif FIO___MATH_MSVC_X64
+  /* full-width carry_in, as the portable path (carry_out may be 2) */
+  unsigned __int64 u;
+  unsigned char c = _addcarry_u64(0, b, carry_in, &u);
+  c += _addcarry_u64(0, a, u, &u);
+  *carry_out = c;
+  return u;
 #else
   uint64_t u = a + (b += carry_in);
   *carry_out = (b < carry_in) + (u < a);
@@ -4022,6 +4039,12 @@ FIO_MIFN uint64_t fio_math_subc64(uint64_t a,
   __uint128_t u = (__uint128_t)a - b - borrow_in;
   if (borrow_out)
     *borrow_out = (uint64_t)(u >> 127U);
+#elif FIO___MATH_MSVC_X64
+  /* full-width borrow_in, as the portable path (borrow_out may be 2) */
+  unsigned __int64 u;
+  unsigned char c = _subborrow_u64(0, a, b, &u);
+  c += _subborrow_u64(0, u, borrow_in, &u);
+  *borrow_out = c;
 #else
   uint64_t u = a - b;
   a = u > a;
@@ -4049,6 +4072,10 @@ FIO_MIFN uint64_t fio_math_mulc64(uint64_t a, uint64_t b, uint64_t *carry_out) {
 #if defined(__SIZEOF_INT128__)
   __uint128_t r = (__uint128_t)a * b;
   *carry_out = (uint64_t)(r >> 64U);
+#elif FIO___MATH_MSVC_X64
+  unsigned __int64 hi;
+  uint64_t r = _umul128(a, b, &hi);
+  *carry_out = hi;
 #else /* long multiplication using 32 bits results in up to 64 bit result */
   uint64_t r, midc = 0, lowc = 0;
   const uint64_t al = a & 0xFFFFFFFF;
@@ -6305,7 +6332,9 @@ FIO_MAYBE_UNUSED void *fio_mem_sys_realloc(void *mem,
   if (!old_len)
     return NULL;
   if (new_len > old_len) {
-#if defined(__linux__)
+    /* Linux alone does not guarantee a declaration: libc feature selection
+     * may have happened before this header defined _GNU_SOURCE. */
+#if defined(__linux__) && defined(MREMAP_MAYMOVE)
     result = mremap(mem, old_len, new_len, 0);
     if (result != MAP_FAILED)
       return result;
@@ -30276,7 +30305,9 @@ Queue API
 
 /** May be used to initialize global, static memory, queues. */
 #define FIO_QUEUE_STATIC_INIT(queue)                                          \
-  { .consumers = FIO_LIST_INIT((queue).consumers), }
+  {                                                                          \
+    .consumers = { .next = &(queue).consumers, .prev = &(queue).consumers },    \
+  }
 
 /** Initializes a fio_queue_s object. */
 FIO_IFUNC void fio_queue_init(fio_queue_s *q);
