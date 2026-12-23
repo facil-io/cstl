@@ -10,6 +10,8 @@
 
 **API**: (`core`) adds `fio_atomic_store` (a release store), `FIO_CACHE_LINE_SIZE` and `fio_lock_line_s`, a lock filling its own aligned cache line. A contended lock should sit in its own cache line, so threads waiting for it don't slow down access to nearby data: use `fio_lock_line_s` for static / global locks, and keep embedded locks away from frequently written fields.
 
+**API**: (`core`) adds a draft system page allocator (`fio_mem_sys_alloc`, `fio_mem_sys_realloc`, `fio_mem_sys_free`): zeroed, page-aligned, whole-page memory taken direct from the system (`mmap` / `VirtualAlloc`), for large, long-lived buffers or for backing a custom allocator. Define `FIO_MEM_SYS_FORCE_STATIC` to serve every allocation from a fixed static arena instead (sized by `FIO_MEM_SYS_STATIC_SIZE_LOG`, 256 MiB by default); the static pool is also used automatically on systems without a supported allocator. These functions have external linkage, so multi-translation-unit builds use the usual `FIO_EXTERN` / `FIO_EXTERN_COMPLETE` pattern.
+
 **BREAK**: (`queue`) `FIO_QUEUE` is a new MPMC task queue (`fio-stl/011 queue.h`) that replaces the previous queue. `fio_queue_s` is larger (producers and consumers use separate cache lines), and queues are meant to be allocated statically or embedded in long-lived objects, so `fio_queue_new` and `fio_queue_free` are removed (use `fio_queue_init` / `FIO_QUEUE_STATIC_INIT` and `fio_queue_destroy`). Also removed:
 - `fio_queue_push_urgent`: use a second queue and perform it first.
 - `fio_queue_count`: use `fio_queue_is_empty`.
@@ -21,6 +23,10 @@ The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker 
 **API**: (`queue`) adds `fio_queue_is_empty`, `fio_queue_perform_try`, `FIO_QUEUE_RESERVED_TASK_COUNT` (the size of the static task pool shared by all queues, default 524288 tasks) and `FIO_QUEUE_DYNAMIC_ALLOC` (if true, the default, tasks are allocated from the heap when the static pool is exhausted; otherwise such a push fails).
 
 **API**: (`der`) adds `fio_der_oid_value`, `fio_der_oid_eq` and `fio_der_encode_oid`, so OIDs can be compared against the `FIO_X509_OID_*` constants (and encoded) without dot-string parsing.
+
+**API**: (`p384`) adds `fio_p384_shared_secret` (ECDH): returns the fixed-width big-endian x-coordinate of `secret_key * their_public_key`, computed with the constant-time ladder. Accepts SEC 1 uncompressed (97 byte) and compressed (49 byte) peer keys and rejects malformed, off-curve and non-canonical points.
+
+**API**: (`p256`, `p384`) adds raw ECDSA signing, `fio_ecdsa_p256_sign_raw` and `fio_ecdsa_p384_sign_raw`: the same signing as `fio_ecdsa_p256_sign` / `fio_ecdsa_p384_sign`, but emitting the fixed-width big-endian `r` and `s` components (with leading zero bytes where needed) instead of a DER-encoded signature.
 
 **API**: (`mldsa`) adds `FIO_MLDSA`, pure ML-DSA-44 signatures (FIPS 204): `fio_mldsa44_keypair`, `fio_mldsa44_keypair_derand`, `fio_mldsa44_public_key` (derives the public key from an expanded secret key and checks its t0 / tr consistency), `fio_mldsa44_sign` (hedged) and `fio_mldsa44_verify`, with optional context strings.
 - Selecting `FIO_MLDSA` pulls in only SHAKE and the RNG; `FIO_CRYPTO` includes it.
@@ -51,6 +57,8 @@ The timer queue API is unchanged. `fio_queue_workers_wake` now wakes one worker 
 - With all four ML-DSA scratch slots (per translation unit) busy, a handshake fails closed rather than waiting: signing sends `internal_error` and no CertificateVerify, verification sends `decrypt_error` and marks nothing verified.
 - Without `FIO_MLDSA`, `FIO_TLS13_SIGNATURE_MLDSA44` is never offered, selected, signed or verified.
 - Native handshakes completed with OpenSSL in the tested configurations (OpenSSL 3.5.7 and 3.6.1, default provider; both directions, mutual authentication). This needs an OpenSSL provider with ML-DSA support.
+
+**Fix**: (`core`) 64-bit carry math (`fio_math_addc64`, `fio_math_subc64`, `fio_math_mulc64`) now uses `<intrin.h>` intrinsics on MSVC x64. The portable fallbacks are miscompiled by MSVC >= 19.51 at `/O1` / `/O2` (an inlined `fio_math_mulc64` with a constant operand), which broke P-384 (and other carry-math users) in Windows release builds.
 
 **Fix**: (`io`) CTRL+C no longer force-exits workers or logs "abnormal worker exit detected". Each worker got the terminal's SIGINT and then the root process's SIGTERM, and it treated the second signal as an emergency stop. Stop signals within 100ms of the first now count as one request; later ones still force an exit.
 
