@@ -1,6 +1,6 @@
 # Change Log
 
-### 0.8.7 - unreleased
+### 0.8.7 - 2026-12-25
 
 **Security**: (`http`) fixes a memory safety issue in HTTP handle cleanup that could affect server availability. All HTTP server users should upgrade (GHSA-hxcf-jgvh-vp93, reported by @MountainFlayer).
 
